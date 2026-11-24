@@ -1,0 +1,12 @@
+%% 새한 EMQX ACL — emqx/docker-entrypoint.sh 가 __BRIDGE__/__CLIENT__(사용자), __PREFIX__(MQTT_TOPIC_PREFIX),
+%% __BRIDGE_TOPIC__(MQTT_BRIDGE_STATUS_TOPIC) 을 실제 값으로 바꿔 etc/acl.conf 로 만든다. 위에서부터 첫 일치 규칙 적용.
+
+%% bridge(opcua-client): 설비 데이터·상태 발행, 명령 구독, 결과 발행, 잔류 명령 지우기, 브리지 상태(LWT)
+{allow, {username, "__BRIDGE__"}, all, ["__PREFIX__/#", "__BRIDGE_TOPIC__"]}.
+
+%% client(AI·MES 등 외부 소비자): 데이터·상태·결과 구독, 명령 발행(잔류 금지 — 재연결 때 옛 명령이 다시 실행되지 않게)
+{allow, {username, "__CLIENT__"}, subscribe, ["__PREFIX__/+/data", "__PREFIX__/+/status", "__PREFIX__/+/cmd/result", "__BRIDGE_TOPIC__"]}.
+{allow, {username, "__CLIENT__"}, {publish, [{retain, false}]}, ["__PREFIX__/+/cmd"]}.
+
+%% 그 외 전부 거부(시스템 토픽·와일드카드 전체 구독 포함)
+{deny, all}.

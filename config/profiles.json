@@ -1,0 +1,279 @@
+{
+ "about": "AI CONTROL MEMORY TABLE(새한AI_MAP_20260825.xlsx) 필드 정의 — 시뮬레이터·Node-RED·OPC UA 주소공간·플로우 생성기가 모두 이 파일을 쓴다. d=D번호, bit=워드 내 비트, type=BIT|WORD|DWORD, access=R(PLC 가 쓰고 AI 는 읽기)|RW(AI 가 쓰는 지령·설정). Modbus HR 주소 = d + addressOffset(설비별, 기본 0). DWORD 는 하위 워드가 낮은 주소(wordOrder LH). 읽기/쓰기 구분은 고객 확인(2026-10-20) 기준: AI 가 쓰는 것은 REMOTE ON / REMOTE STOP 뿐, 나머지는 모두 읽기(설비RUN/STOP 인터페이스는 Modbus 주소가 없는 물리 배선).",
+ "wordOrder": "LH",
+ "fields": {
+  "REMOTE_CONTROL_ON": {
+   "label": "REMOTE CONTROL ON (원격 가능 상태)",
+   "d": 3000,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R",
+   "note": "PLC 가 원격 제어 가능 상태를 표시. 0 이면 AI 의 REMOTE ON 을 받지 않는다"
+  },
+  "REMOTE_ON": {
+   "label": "REMOTE ON (리모트 컨트롤 시작 신호)",
+   "d": 3001,
+   "bit": 0,
+   "type": "BIT",
+   "access": "RW",
+   "note": "AI → PLC. 시작 후 PLC 가 설비RUN인터페이스로 설비를 운전"
+  },
+  "REMOTE_STOP": {
+   "label": "REMOTE STOP (리모트 컨트롤 종료 신호)",
+   "d": 3002,
+   "bit": 0,
+   "type": "BIT",
+   "access": "RW",
+   "note": "AI → PLC. 설비STOP인터페이스로 정지"
+  },
+  "CURRENT": {
+   "label": "현재전류",
+   "d": 3010,
+   "type": "WORD",
+   "access": "R"
+  },
+  "CURRENT_MAX": {
+   "label": "MAX전류",
+   "d": 3011,
+   "type": "WORD",
+   "access": "R"
+  },
+  "CURRENT_MIN": {
+   "label": "MIN전류",
+   "d": 3012,
+   "type": "WORD",
+   "access": "R"
+  },
+  "CURRENT_MAX_WARN": {
+   "label": "MAX전류경고",
+   "d": 3015,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R"
+  },
+  "CURRENT_MIN_WARN": {
+   "label": "MIN전류경고",
+   "d": 3016,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R"
+  },
+  "RPM": {
+   "label": "현재RPM",
+   "d": 3020,
+   "type": "WORD",
+   "access": "R"
+  },
+  "RPM_MAX": {
+   "label": "MAX RPM",
+   "d": 3021,
+   "type": "WORD",
+   "access": "R"
+  },
+  "RPM_MIN": {
+   "label": "MIN RPM",
+   "d": 3022,
+   "type": "WORD",
+   "access": "R"
+  },
+  "RPM_MAX_WARN": {
+   "label": "MAX RPM경고",
+   "d": 3025,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R"
+  },
+  "RPM_MIN_WARN": {
+   "label": "MIN RPM경고",
+   "d": 3026,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R"
+  },
+  "CAN_SET_QTY": {
+   "label": "깡통설정수량",
+   "d": 3030,
+   "type": "DWORD",
+   "access": "R"
+  },
+  "CAN_CUR_QTY": {
+   "label": "깡통현재수량",
+   "d": 3032,
+   "type": "DWORD",
+   "access": "R"
+  },
+  "CAN_FILL_DONE": {
+   "label": "깡통채움완료신호",
+   "d": 3035,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R"
+  },
+  "CAN_A_SET_QTY": {
+   "label": "깡통설정수량 A",
+   "d": 3030,
+   "type": "DWORD",
+   "access": "R"
+  },
+  "CAN_A_CUR_QTY": {
+   "label": "깡통현재수량 A",
+   "d": 3032,
+   "type": "DWORD",
+   "access": "R"
+  },
+  "CAN_A_FILL_DONE": {
+   "label": "깡통채움완료신호 A",
+   "d": 3035,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R"
+  },
+  "CAN_B_SET_QTY": {
+   "label": "깡통설정수량 B",
+   "d": 3060,
+   "type": "DWORD",
+   "access": "R"
+  },
+  "CAN_B_CUR_QTY": {
+   "label": "깡통현재수량 B",
+   "d": 3062,
+   "type": "DWORD",
+   "access": "R",
+   "note": "시트는 D3065로 기재되어 있으나 D3065.0(완료신호)과 겹침 → A(+2)와 같은 간격인 D3062로 가정. 현장 확인 필요"
+  },
+  "CAN_B_FILL_DONE": {
+   "label": "깡통채움완료신호 B",
+   "d": 3065,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R"
+  },
+  "DMP_ERR": {
+   "label": "DMP ERR",
+   "d": 3040,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R"
+  },
+  "LOCAL_RUN_LAMP": {
+   "label": "LOCAL RUN LAMP",
+   "d": 3041,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R",
+   "note": "PLC 표시(읽기)"
+  },
+  "LOCAL_STOP_LAMP": {
+   "label": "LOCAL STOP LAMP",
+   "d": 3042,
+   "bit": 0,
+   "type": "BIT",
+   "access": "R",
+   "note": "PLC 표시(읽기)"
+  },
+  "REMOTE_ON_DELAY": {
+   "label": "REMOTE ON DELAY TIME (원격 경과시간 ***.*초)",
+   "d": 3050,
+   "type": "WORD",
+   "access": "R",
+   "unit": "0.1s",
+   "note": "PLC 가 REMOTE ON 이후 경과 시간을 0.1초 단위로 표시"
+  }
+ },
+ "profiles": {
+  "standard": {
+   "about": "전 항목 (R1~R10, H 계열 등 — AI MAP 미등재 설비도 이 맵으로 공통적용 가정)",
+   "fields": [
+    "REMOTE_CONTROL_ON",
+    "REMOTE_ON",
+    "REMOTE_STOP",
+    "CURRENT",
+    "CURRENT_MAX",
+    "CURRENT_MIN",
+    "CURRENT_MAX_WARN",
+    "CURRENT_MIN_WARN",
+    "RPM",
+    "RPM_MAX",
+    "RPM_MIN",
+    "RPM_MAX_WARN",
+    "RPM_MIN_WARN",
+    "CAN_SET_QTY",
+    "CAN_CUR_QTY",
+    "CAN_FILL_DONE",
+    "DMP_ERR",
+    "LOCAL_RUN_LAMP",
+    "LOCAL_STOP_LAMP",
+    "REMOTE_ON_DELAY"
+   ],
+   "blocks": [
+    {
+     "d": 3000,
+     "len": 51
+    }
+   ]
+  },
+  "no-dmp": {
+   "about": "DMP ERR 없음 (AI MAP 'X': R61, R63~R66)",
+   "fields": [
+    "REMOTE_CONTROL_ON",
+    "REMOTE_ON",
+    "REMOTE_STOP",
+    "CURRENT",
+    "CURRENT_MAX",
+    "CURRENT_MIN",
+    "CURRENT_MAX_WARN",
+    "CURRENT_MIN_WARN",
+    "RPM",
+    "RPM_MAX",
+    "RPM_MIN",
+    "RPM_MAX_WARN",
+    "RPM_MIN_WARN",
+    "CAN_SET_QTY",
+    "CAN_CUR_QTY",
+    "CAN_FILL_DONE",
+    "LOCAL_RUN_LAMP",
+    "LOCAL_STOP_LAMP",
+    "REMOTE_ON_DELAY"
+   ],
+   "blocks": [
+    {
+     "d": 3000,
+     "len": 51
+    }
+   ]
+  },
+  "former": {
+   "about": "포머 — 깡통채움 A·B 분리 제어, DMP ERR 없음 (H74, H75, H77, H80)",
+   "fields": [
+    "REMOTE_CONTROL_ON",
+    "REMOTE_ON",
+    "REMOTE_STOP",
+    "CURRENT",
+    "CURRENT_MAX",
+    "CURRENT_MIN",
+    "CURRENT_MAX_WARN",
+    "CURRENT_MIN_WARN",
+    "RPM",
+    "RPM_MAX",
+    "RPM_MIN",
+    "RPM_MAX_WARN",
+    "RPM_MIN_WARN",
+    "CAN_A_SET_QTY",
+    "CAN_A_CUR_QTY",
+    "CAN_A_FILL_DONE",
+    "CAN_B_SET_QTY",
+    "CAN_B_CUR_QTY",
+    "CAN_B_FILL_DONE",
+    "LOCAL_RUN_LAMP",
+    "LOCAL_STOP_LAMP",
+    "REMOTE_ON_DELAY"
+   ],
+   "blocks": [
+    {
+     "d": 3000,
+     "len": 66
+    }
+   ]
+  }
+ }
+}

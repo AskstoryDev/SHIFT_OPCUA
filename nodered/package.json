@@ -1,0 +1,10 @@
+{
+  "name": "saehan-nodered-lib",
+  "version": "1.0.0",
+  "private": true,
+  "description": "새한 Node-RED 라이브러리(설비 상태·쓰기 분배·OPC UA 주소공간) + 플로우 생성기. Modbus 통신은 node-red-contrib-modbus 노드.",
+  "scripts": {
+    "test": "node --test test/runtime.test.js test/opcua.test.js",
+    "build:flows": "node tools/build-flows.js"
+  }
+}

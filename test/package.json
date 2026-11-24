@@ -1,0 +1,8 @@
+{
+  "name": "saehan-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "종단 간 검증 — OPC UA(Node-RED ↔ 시뮬레이터), MQTT(EMQX ↔ opcua-client ↔ OPC UA)",
+  "scripts": { "e2e": "node opcua-e2e.js", "e2e:mqtt": "node mqtt-e2e.js" },
+  "dependencies": { "mqtt": "5.15.2", "node-opcua": "^2.156.0" }
+}

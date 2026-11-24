@@ -1,0 +1,14 @@
+node_modules/
+.env
+*.log
+tls/
+
+# keys and certificates
+*.pem
+*.key
+
+# load-test output (EC2 ~/saehan/loadtest)
+loadtest/
+
+# macOS
+.DS_Store

@@ -1,0 +1,8 @@
+**/node_modules
+**/npm-debug.log
+test/node_modules
+.env
+*.md
+tools/*.py
+tls/
+.git
