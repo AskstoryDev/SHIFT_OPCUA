@@ -2,10 +2,13 @@
 //   cd test && npm install && MQTT_CLIENT_PASSWORD=… node mqtt-e2e.js
 // 환경변수: MQTT_URL(기본 mqtt://127.0.0.1:1883) MQTT_CLIENT_USER(기본 client) MQTT_CLIENT_PASSWORD(필수)
 //           MQTT_TOPIC_PREFIX(기본 saehan/screw) MQTT_BRIDGE_STATUS_TOPIC(기본 saehan/bridge/status)
-//           SIM_URL(기본 http://127.0.0.1:18080, 비우면 not-ready·장애 시험 생략) E2E_DEVICE(R1) E2E_FAULT_DEVICE(R2)
-//           E2E_PANEL_DEVICE(R3) E2E_EXPECT_DEVICES(기본: 레지스트리 + SCOPE/DEVICE_FILTER 로 계산)  MQTT(mqtt 패키지 경로)
+//           SIM_URL(기본 http://127.0.0.1:18080, 비우면 원격 운전·장애 시험 생략) E2E_DEVICE(R1) E2E_FAULT_DEVICE(R2)
+//           E2E_PANEL_DEVICE(R3) E2E_B_DEVICE(기본: 대상 중 첫 B 설비) E2E_ANEW_DEVICE(H44)
+//           E2E_EXPECT_DEVICES(기본: 레지스트리 + SCOPE/DEVICE_FILTER 로 계산)  MQTT(mqtt 패키지 경로)
 //           OPCUA_POLL_MS(기본 1000 — 브리지와 같게) MQTT_DATA_ON_CHANGE(true 면 매 주기 발행 시험 생략)
-// 순서: 인증·ACL → 전 설비 retained data/status 수신 → 원격 제어(REMOTE ON 펄스 → 운전 → REMOTE STOP) → 거부 사례 → 장애·복구
+// 전제: 브리지 CMD_ALLOWED_KEYS 기본값(설정값 8종), Node-RED WRITE_POLICY=registry
+// 순서: 인증·ACL → 전 설비 retained data/status 수신 → 설정값 명령(실제값) → 거부 사례 → 쓰기 정책
+//       → 원격 운전 시퀀스(시뮬 /panel 이 PLC 쪽 REMOTE ON/STOP 을 줌) → 설정값 원복 → 장애·복구
 'use strict';
 const http = require('http');
 const path = require('path');
@@ -32,6 +35,8 @@ const { registry } = map.loadAll();
 const selected = map.selectDevices(registry, { filter: process.env.DEVICE_FILTER || '', scope: process.env.SCOPE || '' });
 const EXPECT = Number(process.env.E2E_EXPECT_DEVICES) || selected.length;
 const has = (t) => selected.some((d) => d.tag === t);
+const B_DEV = process.env.E2E_B_DEVICE || (selected.find((d) => d.scope === 'B') || {}).tag;
+const ANEW_DEV = process.env.E2E_ANEW_DEVICE || 'H44';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
@@ -59,6 +64,7 @@ function post(url) {
   });
 }
 const conn = (opts) => mqtt.connectAsync(URL_, { reconnectPeriod: 0, connectTimeout: 5000, clean: true, ...opts });
+const decimals2 = (x) => typeof x === 'number' && Math.abs(x * 100 - Math.round(x * 100)) < 1e-6;
 
 (async () => {
   // ── 인증 ──
@@ -118,10 +124,11 @@ const conn = (opts) => mqtt.connectAsync(URL_, { reconnectPeriod: 0, connectTime
   const allGood = await until(() => [...status.values()].filter((s) => s.quality === 'GOOD').length >= EXPECT, 30000);
   step('all devices GOOD', allGood, `${[...status.values()].filter((s) => s.quality === 'GOOD').length}/${EXPECT}`);
   const d0 = data.get(DEV);
+  const v0 = (d0 && d0.values) || {};
   step(
-    `${DEV} data payload shape`,
-    Boolean(d0 && d0.tag === DEV && d0.values && typeof d0.values.REMOTE_CONTROL_ON === 'boolean' && typeof d0.values.RPM === 'number' && d0.quality),
-    d0 ? Object.keys(d0.values).length + ' fields' : 'none',
+    `${DEV} data payload shape (engineering values)`,
+    Boolean(d0 && d0.tag === DEV && d0.quality && typeof v0.REMOTE_CONTROL_ON === 'boolean' && typeof v0.RPM === 'number' && decimals2(v0.CURRENT) && decimals2(v0.CURRENT_MAX) && Number.isInteger(v0.GOOD_QTY)),
+    d0 ? `${Object.keys(v0).length} fields, CURRENT=${v0.CURRENT} CURRENT_MAX=${v0.CURRENT_MAX} GOOD_QTY=${v0.GOOD_QTY}` : 'none',
   );
 
   if (PERIOD > 0) {
@@ -135,7 +142,7 @@ const conn = (opts) => mqtt.connectAsync(URL_, { reconnectPeriod: 0, connectTime
     for (const [tag, xs] of live) for (const x of xs) perTick.set(x.ts, (perTick.get(x.ts) || 0) + 1);
     const full = Math.max(0, ...perTick.values());
     step(`all ${EXPECT} devices share one ts per period`, full >= EXPECT, `${full} devices on one tick, ${perTick.size} ticks`);
-    // GOOD 이면 Node-RED 가 3주기(3초) 안에 읽은 값 — 그 판정과 같은 Read 에서 온 sourceTs 도 그 안이어야 한다
+    // GOOD 이면 Node-RED 가 3주기(3초) 안에 두 블록을 모두 읽은 값 — sourceTs(가장 오래된 블록 읽기 시각)도 그 안이어야 한다
     const good = [...live.values()].flat().filter((x) => x.quality === 'GOOD');
     const lag = Math.max(...good.map((x) => x.ts - x.sourceTs));
     step('sourceTs of GOOD samples ≤ 3.5s behind ts', good.length > 0 && lag <= 3500, `max ${lag}ms over ${good.length}`);
@@ -151,95 +158,135 @@ const conn = (opts) => mqtt.connectAsync(URL_, { reconnectPeriod: 0, connectTime
     return resultsById.get(requestId) || { status: 'NO_RESULT' };
   };
   const v = (k, tag = DEV) => data.get(tag) && data.get(tag).values[k];
+  const restores = []; // 시험 전 설정값 [{ tag, key, value }] — 끝에서 되돌린다
+  // 설정값 명령 → 결과 Good → data 에 그 값이 실려 온다(실제값 그대로)
+  const setting = async (tag, key, value, expect = value) => {
+    if (!restores.some((x) => x.tag === tag && x.key === key)) restores.push({ tag, key, value: v(key, tag) });
+    const r = await cmd(tag, { key, value });
+    const seen = r.ok === true && r.status === 'Good' && (await until(() => v(key, tag) === expect, 10000));
+    return { ok: seen, detail: `${r.status}${r.error ? ' ' + r.error : ''}, data ${key}=${v(key, tag)}` };
+  };
 
   if (has(DEV)) {
-    step(`${DEV} REMOTE CONTROL ON (원격 가능)`, await until(() => v('REMOTE_CONTROL_ON') === true, 10000));
-    // 기준 상태: 정지(로컬 자동운전 중일 수 있음) + 이전 세션의 경과시간(고정값) 기록
-    const r0 = await cmd(DEV, { key: 'REMOTE_STOP', value: true, pulseMs: 500 });
-    step(`${DEV} baseline: REMOTE STOP pulse → stopped`, r0.ok && (await until(() => v('RPM') === 0 && v('LOCAL_STOP_LAMP') === true, 15000)), `${r0.status}, RPM=${v('RPM')}`);
-    await sleep(1500);
-    const e0 = v('REMOTE_ON_DELAY');
-    const r1 = await cmd(DEV, { key: 'REMOTE_ON', value: true, pulseMs: 500 });
-    step(`${DEV} REMOTE ON pulse → Good, reset read back as 0`, r1.ok && r1.writes && r1.writes.length === 2 && r1.verified === true, `${r1.status} verified=${r1.verified} ${JSON.stringify(r1.writes)}`);
-    // 새 세션이면 경과시간이 0 부터 다시 센다 → 이전 고정값(e0)에서 바뀌어야 한다
-    step(`${DEV} new remote session (elapsed restarts, was ${e0 / 10}s)`, await until(() => v('REMOTE_ON_DELAY') !== e0, 10000), `${v('REMOTE_ON_DELAY') / 10}s`);
-    step(
-      `${DEV} running: elapsed ≥ 1s, RPM > 0, RUN lamp on`,
-      await until(() => v('REMOTE_ON_DELAY') >= 10 && v('RPM') > 0 && v('LOCAL_RUN_LAMP') === true && v('LOCAL_STOP_LAMP') === false, 15000),
-      `elapsed=${v('REMOTE_ON_DELAY') / 10}s RPM=${v('RPM')}`,
-    );
-    const eRun = v('REMOTE_ON_DELAY');
-    const r2 = await cmd(DEV, { key: 'REMOTE_STOP', value: true, pulseMs: 500 });
-    step(`${DEV} REMOTE STOP pulse → Good, verified`, r2.ok && r2.verified === true, `${r2.status} verified=${r2.verified}`);
-    step(`${DEV} STOP lamp on, RPM 0`, await until(() => v('LOCAL_STOP_LAMP') === true && v('RPM') === 0, 15000), `RPM=${v('RPM')}`);
-    await sleep(1500);
-    const e1 = v('REMOTE_ON_DELAY');
-    const k0 = (live.get(DEV) || []).length;
-    await sleep(2500);
-    step(`${DEV} elapsed frozen after STOP`, v('REMOTE_ON_DELAY') === e1 && e1 >= eRun, `${eRun / 10}s → ${e1 / 10}s`);
-    if (PERIOD > 0 && PERIOD <= 1000) {
-      const k = (live.get(DEV) || []).length - k0;
-      step(`${DEV} data keeps coming while stopped (unchanged values)`, k >= 2, `${k} messages in 2.5s`);
-    }
+    // ── 설정값 쓰기(실제값) — AI 가 쓰는 것은 MAX/MIN 전류·RPM, 깡통설정수량, DELAY TIME 뿐 ──
+    let s = await setting(DEV, 'CURRENT_MAX', 61.2);
+    step(`${DEV} CURRENT_MAX ← 61.2 A → Good, data 61.2`, s.ok, s.detail);
+    s = await setting(DEV, 'RPM_MAX', 1999);
+    step(`${DEV} RPM_MAX ← 1999 → Good, data 1999`, s.ok, s.detail);
+    s = await setting(DEV, 'CAN_SET_QTY', 70000);
+    step(`${DEV} CAN_SET_QTY ← 70000 (DWORD) → Good, data 70000`, s.ok, s.detail);
+    s = await setting(DEV, 'DELAY_TIME', '250', 250);
+    step(`${DEV} DELAY_TIME ← "250" (numeric string) → Good, data 250`, s.ok, s.detail);
 
-    // 거부 사례
-    const bad1 = await cmd(DEV, { key: 'CAN_SET_QTY', value: 1 });
-    step('key outside allowlist → BadNotWritable (bridge)', bad1.status === 'BadNotWritable', bad1.error);
-    const bad2 = await cmd(DEV, { key: 'REMOTE_ON', value: 5 });
-    step('bad value → BadTypeMismatch (bridge)', bad2.status === 'BadTypeMismatch');
-    const bad3 = await cmd(DEV, { key: 'REMOTE_STOP', value: false, ts: new Date(Date.now() - 60000).toISOString() });
+    // ── 거부 사례(브리지) ──
+    const notAllowed = [await cmd(DEV, { key: 'REMOTE_ON', value: true }), await cmd(DEV, { key: 'REMOTE_STOP', value: true, pulseMs: 500 }), await cmd(DEV, { key: 'GOOD_QTY', value: 0 })];
+    step('REMOTE_ON / REMOTE_STOP / GOOD_QTY not in allowlist → BadNotWritable (bridge)', notAllowed.every((r) => r.status === 'BadNotWritable'), notAllowed.map((r) => r.status).join(','));
+    const badValues = [
+      ['CURRENT_MAX 61.234', await cmd(DEV, { key: 'CURRENT_MAX', value: 61.234 }), 'BadOutOfRange'],
+      ['RPM_MAX 1500.5', await cmd(DEV, { key: 'RPM_MAX', value: 1500.5 }), 'BadTypeMismatch'],
+      ['DELAY_TIME -1', await cmd(DEV, { key: 'DELAY_TIME', value: -1 }), 'BadOutOfRange'],
+      ['DELAY_TIME 65536', await cmd(DEV, { key: 'DELAY_TIME', value: 65536 }), 'BadOutOfRange'],
+      ['CURRENT_MAX "abc"', await cmd(DEV, { key: 'CURRENT_MAX', value: 'abc' }), 'BadTypeMismatch'],
+      ['DELAY_TIME true', await cmd(DEV, { key: 'DELAY_TIME', value: true }), 'BadTypeMismatch'],
+    ];
+    step('invalid values rejected (decimals, integer, range, type)', badValues.every(([, r, want]) => r.status === want && r.ok === false), badValues.map(([n, r]) => `${n}:${r.status}`).join(', '));
+    const pulse = await cmd(DEV, { key: 'DELAY_TIME', value: 100, pulseMs: 500 });
+    step('pulseMs on a non-BIT key → BadInvalidArgument (bridge)', pulse.status === 'BadInvalidArgument', `${pulse.status} ${pulse.error || ''}`);
+    step(`${DEV} settings unchanged after rejected commands`, v('CURRENT_MAX') === 61.2 && v('RPM_MAX') === 1999 && v('DELAY_TIME') === 250);
+    const bad3 = await cmd(DEV, { key: 'DELAY_TIME', value: 250, ts: new Date(Date.now() - 60000).toISOString() });
     step('stale command → BadRequestTimeout (bridge)', bad3.status === 'BadRequestTimeout');
-    const bad4 = await cmd('ZZ999', { key: 'REMOTE_STOP', value: false });
+    const bad4 = await cmd('ZZ999', { key: 'DELAY_TIME', value: 250 });
     step('unknown device → BadNodeIdUnknown (bridge)', bad4.status === 'BadNodeIdUnknown');
     // requestId·ts 없는 명령은 쓰지 않는다(재전송 중복·지연 실행 방지)
     const noTs = crypto.randomUUID();
-    await c.publishAsync(`${PREFIX}/${DEV}/cmd`, JSON.stringify({ key: 'REMOTE_STOP', value: false, requestId: noTs }), { qos: 1 });
+    await c.publishAsync(`${PREFIX}/${DEV}/cmd`, JSON.stringify({ key: 'DELAY_TIME', value: 250, requestId: noTs }), { qos: 1 });
     await until(() => resultsById.has(noTs), 5000, 100);
     step('missing ts → BadInvalidTimestamp (bridge)', (resultsById.get(noTs) || {}).status === 'BadInvalidTimestamp');
     const before = resultsById.size;
-    await c.publishAsync(`${PREFIX}/${DEV}/cmd`, JSON.stringify({ key: 'REMOTE_STOP', value: false, ts: new Date().toISOString() }), { qos: 1 });
+    await c.publishAsync(`${PREFIX}/${DEV}/cmd`, JSON.stringify({ key: 'DELAY_TIME', value: 250, ts: new Date().toISOString() }), { qos: 1 });
     await sleep(1000);
     const noId = [...resultsById.values()].find((r) => r.requestId === null && r.status === 'BadInvalidArgument');
     step('missing requestId → BadInvalidArgument (bridge)', Boolean(noId) && resultsById.size >= before);
 
-    // 중복 requestId: 한 번만 쓰고 결과를 다시 보낸다
+    // 중복 requestId: 한 번만 쓰고 결과를 다시 보낸다(지금 값과 같은 250 이라 무해)
     const dupId = crypto.randomUUID();
-    const d1 = await cmd(DEV, { key: 'REMOTE_STOP', value: false, requestId: dupId });
+    const d1 = await cmd(DEV, { key: 'DELAY_TIME', value: 250, requestId: dupId });
     resultsById.delete(dupId);
-    const d2 = await cmd(DEV, { key: 'REMOTE_STOP', value: false, requestId: dupId });
+    const d2 = await cmd(DEV, { key: 'DELAY_TIME', value: 250, requestId: dupId });
     step('duplicate requestId → same result re-sent', d1.ok && d2.ok && d1.ts === d2.ts);
 
-    // 잔류 명령은 ACL 이 막는다(브로커가 버림 → 결과 없음). 무해한 REMOTE_STOP=false 로 확인
+    // 잔류 명령은 ACL 이 막는다(브로커가 버림 → 결과 없음)
     const retId = crypto.randomUUID();
-    await c.publishAsync(`${PREFIX}/${DEV}/cmd`, JSON.stringify({ key: 'REMOTE_STOP', value: false, requestId: retId }), { qos: 1, retain: true }).catch(() => {});
+    await c.publishAsync(`${PREFIX}/${DEV}/cmd`, JSON.stringify({ key: 'DELAY_TIME', value: 250, requestId: retId }), { qos: 1, retain: true }).catch(() => {});
     await sleep(2000);
     step('retained command dropped by ACL (not executed)', !resultsById.has(retId));
   }
   step('client cannot spoof device data', !spoofSeen && (!data.get(DEV) || data.get(DEV).tag === DEV));
 
-  if (has('H1')) {
-    const r = await cmd('H1', { key: 'REMOTE_ON', value: true });
-    step('H1 REMOTE_ON (no remote RUN) → BadNotWritable (server)', r.status === 'BadNotWritable', r.status);
+  // ── 쓰기 정책(Node-RED WRITE_POLICY=registry): B 는 읽기 전용, A-new(맵 적용)는 설정값 쓰기 가능 ──
+  if (B_DEV && has(B_DEV)) {
+    const r = await cmd(B_DEV, { key: 'DELAY_TIME', value: v('DELAY_TIME', B_DEV) ?? 0 });
+    step(`${B_DEV} (B) setting write → BadNotWritable (server)`, r.status === 'BadNotWritable', r.status);
   }
-  if (has('H44')) {
-    const r = await cmd('H44', { key: 'REMOTE_STOP', value: true });
-    step('H44 (map not applied) → BadNotWritable (server)', r.status === 'BadNotWritable', r.status);
+  if (has(ANEW_DEV)) {
+    const s = await setting(ANEW_DEV, 'DELAY_TIME', 321);
+    step(`${ANEW_DEV} (A-new) DELAY_TIME ← 321 → Good, data 321`, s.ok, s.detail);
   }
 
-  // ── 시뮬레이터 연동: 원격 불가 상태, 통신 장애 ──
+  // ── 원격 운전 시퀀스 — REMOTE ON/STOP 은 PLC(HMI) 쪽 신호. 시뮬 /panel?cmd=on|stop 이 그 비트를 2초 펄스로 준다
+  //    (시뮬 CMD_AUTO_RESET=0 기본값 전제 — 켜면 비트가 다음 스캔에 내려가 data 에 안 실린다) ──
+  if (SIM_URL && has(DEV)) {
+    const panel = (q) => post(`${SIM_URL}/panel?tag=${DEV}&${q}`).catch((e) => e.message);
+    step(`${DEV} REMOTE CONTROL ON (원격 가능)`, await until(() => v('REMOTE_CONTROL_ON') === true, 10000));
+    let p = await panel('cmd=stop');
+    step(`${DEV} baseline: panel REMOTE STOP → stopped`, p === 200 && (await until(() => v('RPM') === 0 && v('LOCAL_STOP_LAMP') === true, 20000)), `HTTP ${p}, RPM=${v('RPM')}`);
+    await sleep(1500); // PLC 스캔이 STOP 을 본 뒤에 ON — 같은 스캔에 둘 다 들어오면 STOP 이 이긴다
+    const q0 = v('GOOD_QTY');
+    p = await panel('cmd=on');
+    step(`${DEV} REMOTE_ON pulse in data (PLC signal, read-only for AI)`, p === 200 && (await until(() => v('REMOTE_ON') === true, 5000)), `HTTP ${p}`);
+    step(
+      `${DEV} panel REMOTE ON → running: RPM > 0, CURRENT > 0, RUN lamp on`,
+      p === 200 && (await until(() => v('RPM') > 0 && v('CURRENT') > 0 && v('LOCAL_RUN_LAMP') === true && v('LOCAL_STOP_LAMP') === false, 15000)),
+      `HTTP ${p}, RPM=${v('RPM')} CURRENT=${v('CURRENT')}`,
+    );
+    step(`${DEV} GOOD_QTY increases while running`, await until(() => v('GOOD_QTY') > q0, 20000), `${q0} → ${v('GOOD_QTY')}`);
+    p = await panel('cmd=stop');
+    step(`${DEV} REMOTE_STOP pulse in data, REMOTE_ON cleared`, p === 200 && (await until(() => v('REMOTE_STOP') === true && v('REMOTE_ON') === false, 5000)), `HTTP ${p}`);
+    step(`${DEV} panel REMOTE STOP → STOP lamp on, RPM 0`, p === 200 && (await until(() => v('LOCAL_STOP_LAMP') === true && v('RPM') === 0, 20000)), `HTTP ${p}, RPM=${v('RPM')}`);
+    if (PERIOD > 0 && PERIOD <= 1000) {
+      const k0 = (live.get(DEV) || []).length;
+      await sleep(2500);
+      const k = (live.get(DEV) || []).length - k0;
+      step(`${DEV} data keeps coming while stopped (unchanged values)`, k >= 2, `${k} messages in 2.5s`);
+    }
+  }
+
+  // ── 설정값 원복 ──
+  if (restores.length) {
+    const back = [];
+    while (restores.length) {
+      const x = restores.pop();
+      const r = x.value === undefined || x.value === null ? { status: 'no original value' } : await cmd(x.tag, { key: x.key, value: x.value });
+      back.push(`${x.tag}.${x.key}=${x.value}:${r.status}`);
+    }
+    step('settings restored', back.every((b) => b.endsWith(':Good')), back.join(', '));
+  }
+
+  // ── 시뮬레이터 연동: 로컬/원격 선택 스위치, 통신 장애 ──
   if (SIM_URL && has(PANEL_DEV)) {
     await post(`${SIM_URL}/panel?tag=${PANEL_DEV}&remote=0`);
-    await until(() => v('REMOTE_CONTROL_ON', PANEL_DEV) === false, 10000);
-    const r = await cmd(PANEL_DEV, { key: 'REMOTE_ON', value: true });
-    step(`${PANEL_DEV} REMOTE_ON while REMOTE CONTROL OFF → BadInvalidState`, r.status === 'BadInvalidState', r.status);
+    const off = await until(() => v('REMOTE_CONTROL_ON', PANEL_DEV) === false, 10000);
     await post(`${SIM_URL}/panel?tag=${PANEL_DEV}&remote=1`);
+    const on = await until(() => v('REMOTE_CONTROL_ON', PANEL_DEV) === true, 10000);
+    step(`${PANEL_DEV} REMOTE_CONTROL_ON follows panel (0 → false, 1 → true)`, off && on);
   }
   if (SIM_URL && has(FAULT_DEV)) {
+    const dt = v('DELAY_TIME', FAULT_DEV) ?? 0; // 오프라인 쓰기 시험에 지금 값을 그대로 쓴다(혹시 쓰여도 무해)
     await post(`${SIM_URL}/fault?tag=${FAULT_DEV}&mode=down`);
     const t0 = Date.now();
     const down = await until(() => status.get(FAULT_DEV) && status.get(FAULT_DEV).quality === 'BAD', 20000);
     step(`${FAULT_DEV} fault → status BAD`, down, `${((Date.now() - t0) / 1000).toFixed(1)}s, ${status.get(FAULT_DEV) && status.get(FAULT_DEV).error}`);
-    const r = await cmd(FAULT_DEV, { key: 'REMOTE_STOP', value: false });
+    const r = await cmd(FAULT_DEV, { key: 'DELAY_TIME', value: dt });
     step(`${FAULT_DEV} command while offline → BadNoCommunication`, r.status === 'BadNoCommunication', r.status);
     await post(`${SIM_URL}/fault?tag=${FAULT_DEV}&mode=ok`);
     const t1 = Date.now();

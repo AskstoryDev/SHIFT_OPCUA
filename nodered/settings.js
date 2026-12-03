@@ -1,4 +1,4 @@
-// 새한 Node-RED 설정 — 컨테이너 환경변수로만 조정한다(docker-compose*.yml / .env).
+// 새한 Node-RED 설정 — 컨테이너 환경변수로만 조정한다(docker-compose.yml / .env).
 //   SAEHAN_HOME                 이미지 안 소스 위치(기본 /usr/src/node-red/saehan)
 //   NODE_RED_CREDENTIAL_SECRET  자격증명 암호화 키
 //   NODE_RED_ADMIN_USER / NODE_RED_ADMIN_PASSWORD_HASH
@@ -8,7 +8,7 @@
 //   UI_HOST                     리슨 주소(기본 0.0.0.0 — 컨테이너 안. 외부 노출은 compose ports/방화벽으로 제한)
 //   ALLOWED_ORIGINS             /saehan/* 에 브라우저 교차 출처 요청을 허용할 Origin 목록(쉼표). 기본 없음
 //   LOG_LEVEL                   info(기본) | debug | warn
-// Modbus 변수는 nodered/tools/build-flows.js, 상태·쓰기 정책·OPC UA 변수는 nodered/lib/runtime.js 참조.
+// Modbus 노드는 nodered/tools/build-flows.js, 상태·블록 병합·쓰기 정책은 nodered/lib/runtime.js, OPC UA 변수는 nodered/lib/opcua-space.js 참조.
 'use strict';
 
 const path = require('path');

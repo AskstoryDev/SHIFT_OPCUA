@@ -1,5 +1,5 @@
 // ─ 레지스트리의 N대 설비 = N개 Modbus TCP 서버(slave) + 공용 스캔 루프 ─────────────────────
-// 설비마다 독립 리스너(실제 IP:502 또는 포트)와 독립 D 메모리. 스캔은 단조 시계 기반 setInterval 하나.
+// 설비마다 독립 리스너(레지스트리 IP:502 또는 포트)와 독립 D 메모리. 스캔은 단조 시계 기반 setInterval 하나.
 'use strict';
 
 const http = require('http');
@@ -11,6 +11,7 @@ const { blocksOf } = require('../../config/map');
 
 // 벽시계가 아닌 단조 시계(NTP 보정·시계 점프에 영향 없음)
 const monoNow = () => performance.timeOrigin + performance.now();
+const PANEL_PULSE_MS = 2000; // POST /panel?cmd= 기본 펄스 폭
 
 function modbusError(code, msg) {
   const e = new Error(msg);
@@ -219,20 +220,38 @@ function createSimulator(cfg, { registry, profiles, log = console.log }) {
       return send(200, { host: d.host, port: d.port, fault: d.fault, ...d.model.snapshot() });
     }
     if (url.pathname === '/panel' && req.method === 'POST') {
-      // 현장 선택 스위치 흉내: REMOTE_CONTROL_ON(원격 가능) 을 켜고 끈다
-      const d = byTag.get(url.searchParams.get('tag') || '');
-      const v = url.searchParams.get('remote');
-      if (!d || !['0', '1'].includes(v)) return send(400, { error: 'POST /panel?tag=<TAG>&remote=0|1' });
-      d.model.setRemoteAllowed(v === '1', monoNow());
-      log(`[sim] panel ${d.tag} remote → ${v}`);
-      return send(200, { tag: d.tag, remoteAllowed: d.model.remoteAllowed });
+      // 설비 패널 흉내. remote=0|1: 로컬/원격 선택 스위치(REMOTE_CONTROL_ON)
+      //               cmd=on|stop: PLC 쪽 REMOTE ON/STOP 신호 펄스. 폭 ms(기본 2초 — 1초 폴링에 한 번 이상 보이게), ms=0 이면 다음 명령까지 유지
+      const q = url.searchParams;
+      const d = byTag.get(q.get('tag') || '');
+      const remote = q.get('remote');
+      const cmd = q.get('cmd');
+      const ms = q.get('ms');
+      const usage = { error: 'POST /panel?tag=<TAG>&remote=0|1 or POST /panel?tag=<TAG>&cmd=on|stop[&ms=<pulse ms>]' };
+      if (!d) return send(400, usage);
+      if (remote !== null && cmd === null && ms === null && ['0', '1'].includes(remote)) {
+        d.model.setRemoteAllowed(remote === '1');
+        log(`[sim] panel ${d.tag} remote → ${remote}`);
+        return send(200, { tag: d.tag, remoteAllowed: d.model.remoteAllowed });
+      }
+      if (cmd !== null && remote === null && ['on', 'stop'].includes(cmd) && (ms === null || /^\d{1,6}$/.test(ms))) {
+        const holdMs = ms === null ? PANEL_PULSE_MS : Number(ms);
+        d.model.panelCommand(cmd, monoNow(), holdMs);
+        log(`[sim] panel ${d.tag} cmd ${cmd}${holdMs ? ` (${holdMs}ms)` : ''}`);
+        const m = d.model;
+        return send(200, { tag: d.tag, cmd, holdMs, REMOTE_ON: m.get('REMOTE_ON'), REMOTE_STOP: m.get('REMOTE_STOP'), remoteAllowed: m.remoteAllowed, remoteRun: d.reg.remoteRun !== false });
+      }
+      return send(400, usage);
     }
     if (url.pathname === '/fault' && req.method === 'POST') {
       return setFault(url.searchParams.get('tag'), url.searchParams.get('mode'))
         .then((r) => send(200, r))
         .catch((e) => send(400, { error: e.message }));
     }
-    return send(404, { error: 'not found', paths: ['/healthz', '/devices', '/devices/:tag', 'POST /fault?tag=&mode=down|hung|ok', 'POST /panel?tag=&remote=0|1'] });
+    return send(404, {
+      error: 'not found',
+      paths: ['/healthz', '/devices', '/devices/:tag', 'POST /fault?tag=&mode=down|hung|ok', 'POST /panel?tag=&remote=0|1', 'POST /panel?tag=&cmd=on|stop[&ms=]'],
+    });
   }
 
   async function start() {

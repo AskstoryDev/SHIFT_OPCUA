@@ -132,11 +132,14 @@ if (cmds.length) {
   const by = {};
   for (const c of cmds) by[c.status] = (by[c.status] || 0) + 1;
   const ms = cmds.map((c) => c.ms);
-  w('## 정상 부하 — 명령(REMOTE_STOP 펄스 500 ms)');
+  // 키가 없는 결과는 키를 기록하기 전 probe(REMOTE_STOP 펄스) — 그때만 펄스 되읽기(verified)가 있다
+  const keys = [...new Set(cmds.map((c) => c.key || 'REMOTE_STOP 펄스'))];
+  const verified = cmds.filter((c) => c.verified !== undefined && c.verified !== null);
+  w(`## 정상 부하 — 명령(${keys.join(', ')})`);
   w();
-  w(`보낸 명령 ${summary?.cmdSent ?? '—'} · 결과 ${cmds.length} · ok ${cmds.filter((c) => c.ok).length} · verified=true ${cmds.filter((c) => c.verified === true).length}`);
+  w(`보낸 명령 ${summary?.cmdSent ?? '—'} · 결과 ${cmds.length} · ok ${cmds.filter((c) => c.ok).length}${verified.length ? ` · verified=true ${verified.filter((c) => c.verified === true).length}` : ''}`);
   w(`status: ${Object.entries(by).map(([k, v]) => `${k} ${v}`).join(', ')}`);
-  w(`명령 → 결과 수신(펄스 500 ms·되읽기 확인 포함) ms p50 / p95 / max: ${fmt(pct(ms, 0.5))} / ${fmt(pct(ms, 0.95))} / ${fmt(max(ms))}`);
+  w(`명령 → 결과 수신(${verified.length ? '펄스·되읽기 확인 포함' : 'OPC UA 쓰기 → Modbus 쓰기 완료'}) ms p50 / p95 / max: ${fmt(pct(ms, 0.5))} / ${fmt(pct(ms, 0.95))} / ${fmt(max(ms))}`);
   w();
 }
 
@@ -246,7 +249,7 @@ if (faults.length) {
     );
   }
   w();
-  w('부분 장애(PLC 10대)는 해당 설비 data 가 UNCERTAIN·BAD 로 계속 오므로 0건 초가 없다. 망 단절·Node-RED 정지·재시작은 경로 전체가 끊기므로 124대 모두 영향을 받는다.');
+  w(`부분 장애(PLC 10대)는 해당 설비 data 가 UNCERTAIN·BAD 로 계속 오므로 0건 초가 없다. 망 단절·Node-RED 정지·재시작은 경로 전체가 끊기므로 ${EXPECT}대 모두 영향을 받는다.`);
   w();
 }
 

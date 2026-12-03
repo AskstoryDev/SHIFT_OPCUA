@@ -6,8 +6,7 @@ FROM ${NODE_RED_IMAGE}
 
 # 팔레트(버전 고정):
 #  - node-red-contrib-modbus 5.60.2 — 의존성 @openp4nr/modbus-serial 을 dl.cloudsmith.io 에서 받는다(빌드 시 인터넷 필요).
-#    폐쇄망 현장 서버는 EC2 등에서 빌드한 이미지를 docker save/load 로 옮긴다.
-#  - node-red-contrib-iiot-opcua 4.1.2 — 기존 프로젝트와 같은 OPC UA 서버
+#  - node-red-contrib-iiot-opcua 4.1.2 — OPC UA 서버(Flex Server)
 RUN npm install --omit=dev --no-audit --no-fund node-red-contrib-modbus@5.60.2 node-red-contrib-iiot-opcua@4.1.2 \
  && npm cache clean --force
 
@@ -16,7 +15,7 @@ COPY --chown=node-red:node-red config ./config
 COPY --chown=node-red:node-red nodered/lib ./nodered/lib
 COPY --chown=node-red:node-red nodered/tools ./nodered/tools
 COPY --chown=node-red:node-red nodered/settings.js nodered/flows.json nodered/docker-entrypoint.sh ./nodered/
-# 종단 간 검증 스크립트(이미지 안의 node-opcua·mqtt 로 실행: README 'E2E') — 이 컨테이너는 plcnet·appnet 둘 다에 있다
+# 종단 간 검증 스크립트(이미지 안의 node-opcua·mqtt 로 실행: README '테스트') — 이 컨테이너는 plcnet·appnet 둘 다에 있다
 COPY --chown=node-red:node-red test/opcua-e2e.js test/mqtt-e2e.js ./test/
 
 WORKDIR /usr/src/node-red

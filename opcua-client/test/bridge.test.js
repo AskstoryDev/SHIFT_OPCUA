@@ -13,15 +13,34 @@ const until = async (cond, ms = 3000) => {
 };
 const NID = (tag, key) => `ns=1;s=SAEHAN.SCREW.${tag}.${key}`;
 
-// 가짜 OPC UA 링크 + 가짜 PLC(비트 저장) + 가짜 폴러(20ms 마다 _LastUpdate 와 비트 값을 브리지에 넣고 onTick)
-function setup({ results = {}, state = 'connected', commands = {}, stuck = new Set(), mqttCfg = {}, bridgeOpts = {} } = {}) {
+// 허용 키(commandFields 결과 모양). BIT1·BIT2 는 펄스·감시 시험용 RW BIT — 지금 맵에는 AI 가 쓰는 BIT 가 없다
+const FIELDS = {
+  CURRENT_MAX: { key: 'CURRENT_MAX', type: 'WORD', scale: 0.01, unit: 'A', dataType: 'Double' },
+  RPM_MAX: { key: 'RPM_MAX', type: 'WORD', unit: 'rpm', dataType: 'UInt16' },
+  CAN_SET_QTY: { key: 'CAN_SET_QTY', type: 'DWORD', unit: 'ea', dataType: 'UInt32' },
+  DELAY_TIME: { key: 'DELAY_TIME', type: 'WORD', unit: 'ms', dataType: 'UInt16' },
+  BIT1: { key: 'BIT1', type: 'BIT', dataType: 'Boolean' },
+  BIT2: { key: 'BIT2', type: 'BIT', dataType: 'Boolean' },
+};
+
+// 가짜 OPC UA 링크 + 가짜 PLC(노드 값 저장) + 가짜 폴러(20ms 마다 _LastUpdate 와 비트 값을 브리지에 넣고 onTick)
+// 서버 노드 DataType 은 FIELDS 와 같고, nodeTypes 로 노드별로 바꾸거나 Bad 상태(노드 없음 등)를 줄 수 있다
+function setup({ results = {}, nodeTypes = {}, state = 'connected', commands = {}, stuck = new Set(), mqttCfg = {}, bridgeOpts = {} } = {}) {
   const writes = [];
   const bits = new Map();
   const link = {
     state,
     monitored: 10,
-    async writeBool(nodeId, value) {
-      writes.push([nodeId, value]);
+    typeReads: 0,
+    async dataTypeOf(nodeId) {
+      this.typeReads++;
+      await sleep(1);
+      if (this.state !== 'connected') return { status: 'BadNotConnected' };
+      const t = nodeTypes[nodeId] || FIELDS[nodeId.split('.').pop()].dataType;
+      return t.startsWith('Bad') ? { status: t } : { dataType: t };
+    },
+    async write(nodeId, dataType, value) {
+      writes.push([nodeId, value, dataType]);
       await sleep(5);
       if (this.state !== 'connected') return 'BadNotConnected';
       const q = results[nodeId];
@@ -85,16 +104,16 @@ function setup({ results = {}, state = 'connected', commands = {}, stuck = new S
   const cfg = {
     mqtt: { prefix: 'saehan/screw', bridgeTopic: 'saehan/bridge/status', dataRetain: true, dataQos: 0, dataOnChange: false, url: 'mqtt://x', ...mqttCfg },
     opcua: { namespaceIndex: 1, root: 'SAEHAN', process: 'SCREW', writeTimeoutMs: 1000, pollMs: 10 },
-    commands: { allowedKeys: ['REMOTE_ON', 'REMOTE_STOP'], maxAgeS: 10, maxSkewS: 5, dedupeS: 60, queuePerDevice: 4, verifyMs: 600, guardS: 60, drainS: 5, ...commands },
+    commands: { allowedKeys: Object.keys(FIELDS), maxAgeS: 10, maxSkewS: 5, dedupeS: 60, queuePerDevice: 4, verifyMs: 600, guardS: 60, drainS: 5, ...commands },
   };
   const devices = [{ tag: 'R1', name: 'r1', scope: 'A-existing' }, { tag: 'R2', name: 'r2', scope: 'A-new' }];
-  const bridge = new Bridge({ cfg, devices, link, log: () => {}, ...bridgeOpts });
+  const bridge = new Bridge({ cfg, devices, fields: FIELDS, link, log: () => {}, ...bridgeOpts });
   bridge.attachMqtt(mqtt);
   const poller = setInterval(() => {
     for (const tag of ['R1', 'R2']) {
       bridge.onValue({ tag, key: '_Quality' }, { value: 'GOOD', status: 'Good' });
       bridge.onValue({ tag, key: '_LastUpdate' }, { value: new Date(), status: 'Good' });
-      for (const key of ['REMOTE_ON', 'REMOTE_STOP']) bridge.onValue({ tag, key }, { value: Boolean(bits.get(NID(tag, key))), status: 'Good' });
+      for (const key of ['BIT1', 'BIT2']) bridge.onValue({ tag, key }, { value: Boolean(bits.get(NID(tag, key))), status: 'Good' });
     }
     if (!paused) bridge.onTick(Date.now());
   }, 20);
@@ -291,7 +310,7 @@ test('while the client is disconnecting nothing is published; stop() cancels a p
 test('OPC UA unreachable at start: status BAD is published, but no empty data replaces the retained values', async () => {
   const t = setup();
   t.pause();
-  const b = new Bridge({ cfg: t.bridge.cfg, devices: [{ tag: 'R9', name: 'x', scope: 'B' }], link: t.link, log: () => {} });
+  const b = new Bridge({ cfg: t.bridge.cfg, devices: [{ tag: 'R9', name: 'x', scope: 'B' }], fields: FIELDS, link: t.link, log: () => {} });
   b.attachMqtt(t.mqtt);
   t.mqtt.sent.length = 0;
   b.onOpcuaState('disconnected', 'connect failed');
@@ -309,7 +328,7 @@ test('OPC UA unreachable at start: status BAD is published, but no empty data re
 test('nothing is published for devices before OPC UA delivered values', async () => {
   const t = setup();
   t.bridge.link.state = 'connecting';
-  const b = new Bridge({ cfg: t.bridge.cfg, devices: [{ tag: 'R9', name: 'x', scope: 'B' }], link: t.link, log: () => {} });
+  const b = new Bridge({ cfg: t.bridge.cfg, devices: [{ tag: 'R9', name: 'x', scope: 'B' }], fields: FIELDS, link: t.link, log: () => {} });
   b.attachMqtt(t.mqtt);
   t.mqtt.sent.length = 0;
   t.mqtt.emit('connect');
@@ -320,27 +339,97 @@ test('nothing is published for devices before OPC UA delivered values', async ()
   await t.done();
 });
 
-test('level write → Good; server refusal passes through; uncertain outcome is flagged', async () => {
-  const t = setup({ results: { [NID('R2', 'REMOTE_ON')]: 'BadInvalidState', [NID('R2', 'REMOTE_STOP')]: 'BadTimeout' } });
-  t.cmd('R1', { key: 'REMOTE_STOP', value: true, requestId: 'a' });
-  t.cmd('R2', { key: 'REMOTE_ON', value: 1, requestId: 'b' });
-  t.cmd('R2', { key: 'REMOTE_STOP', value: 1, requestId: 'c' });
+test('setting writes: engineering value written with the node DataType (Double · UInt16 · UInt32); result carries the value', async () => {
+  const t = setup();
+  t.cmd('R1', { key: 'CURRENT_MAX', value: '61.20', requestId: 'cur' });
+  t.cmd('R1', { key: 'RPM_MAX', value: 1500, requestId: 'rpm' });
+  t.cmd('R1', { key: 'CAN_SET_QTY', value: 70000, requestId: 'qty' });
+  t.cmd('R2', { key: 'DELAY_TIME', value: '123', requestId: 'delay' });
+  t.cmd('R2', { key: 'CURRENT_MAX', value: 0, requestId: 'zero' });
+  await t.idle();
+  assert.deepEqual(Object.fromEntries(t.writes.map(([n, v, dt]) => [n.split('.').slice(-2).join('.'), [v, dt]])), {
+    'R1.CURRENT_MAX': [61.2, 'Double'],
+    'R1.RPM_MAX': [1500, 'UInt16'],
+    'R1.CAN_SET_QTY': [70000, 'UInt32'],
+    'R2.DELAY_TIME': [123, 'UInt16'],
+    'R2.CURRENT_MAX': [0, 'Double'],
+  });
+  assert.equal(t.writes.length, 5);
+  const r = Object.fromEntries(t.results().map((x) => [x.requestId, x]));
+  assert.deepEqual(Object.fromEntries(Object.values(r).map((x) => [x.requestId, [x.ok, x.status, x.value]])), {
+    cur: [true, 'Good', 61.2],
+    rpm: [true, 'Good', 1500],
+    qty: [true, 'Good', 70000],
+    delay: [true, 'Good', 123],
+    zero: [true, 'Good', 0],
+  });
+  assert.equal(r.cur.writes, undefined); // 레벨 쓰기 — 펄스 기록·감시 없음
+  assert.equal(t.bridge.guards.size, 0);
+  await t.done();
+});
+
+test('invalid values and read-only keys are rejected before anything is read or written', async () => {
+  const t = setup();
+  t.cmd('R1', { key: 'CURRENT_MAX', value: 61.234, requestId: 'decimals' });
+  t.cmd('R1', { key: 'RPM_MAX', value: -1, requestId: 'negative' });
+  t.cmd('R1', { key: 'RPM_MAX', value: 1500.5, requestId: 'fraction' });
+  t.cmd('R1', { key: 'DELAY_TIME', value: 'abc', requestId: 'text' });
+  t.cmd('R1', { key: 'CAN_SET_QTY', value: true, requestId: 'bool' });
+  t.cmd('R1', { key: 'REMOTE_ON', value: true, requestId: 'remote' });
+  t.cmd('R1', { key: 'CURRENT_MAX', value: 61.2, pulseMs: 500, requestId: 'pulse' });
+  await t.idle();
+  assert.equal(t.writes.length, 0);
+  assert.equal(t.link.typeReads, 0);
+  const r = Object.fromEntries(t.results().map((x) => [x.requestId, [x.ok, x.status]]));
+  assert.deepEqual(r, {
+    decimals: [false, 'BadOutOfRange'],
+    negative: [false, 'BadOutOfRange'],
+    fraction: [false, 'BadTypeMismatch'],
+    text: [false, 'BadTypeMismatch'],
+    bool: [false, 'BadTypeMismatch'],
+    remote: [false, 'BadNotWritable'],
+    pulse: [false, 'BadInvalidArgument'],
+  });
+  assert.equal(t.bridge.counters.rejected, 7);
+  await t.done();
+});
+
+test('node DataType differs from the profile (raw UInt16 on the server) → BadTypeMismatch; key not on the device → BadNodeIdUnknown; nothing written', async () => {
+  const t = setup({ nodeTypes: { [NID('R1', 'CURRENT_MAX')]: 'UInt16', [NID('R2', 'CAN_SET_QTY')]: 'BadNodeIdUnknown' } });
+  t.cmd('R1', { key: 'CURRENT_MAX', value: 61, requestId: 'type' });
+  t.cmd('R2', { key: 'CAN_SET_QTY', value: 100, requestId: 'missing' });
+  await t.idle();
+  assert.equal(t.writes.length, 0);
+  const r = Object.fromEntries(t.results().map((x) => [x.requestId, x]));
+  assert.equal(r.type.status, 'BadTypeMismatch');
+  assert.match(r.type.error, /UInt16, profile expects Double — not written/);
+  assert.equal(r.missing.status, 'BadNodeIdUnknown');
+  assert.match(r.missing.error, /CAN_SET_QTY is not on R2/);
+  await t.done();
+});
+
+test('server refusal passes through (read-only device); uncertain outcome is flagged', async () => {
+  const t = setup({ results: { [NID('R2', 'CURRENT_MAX')]: 'BadNotWritable', [NID('R2', 'RPM_MAX')]: 'BadTimeout' } });
+  t.cmd('R1', { key: 'RPM_MAX', value: 1500, requestId: 'a' });
+  t.cmd('R2', { key: 'CURRENT_MAX', value: 61.2, requestId: 'b' });
+  t.cmd('R2', { key: 'RPM_MAX', value: 1500, requestId: 'c' });
   await t.idle();
   const r = Object.fromEntries(t.results().map((x) => [x.requestId, x]));
   assert.equal(r.a.ok, true);
-  assert.equal(r.b.status, 'BadInvalidState');
+  assert.equal(r.b.status, 'BadNotWritable');
   assert.equal(r.b.error, undefined);
   assert.equal(r.c.status, 'BadTimeout');
   assert.match(r.c.error, /outcome unknown/);
   await t.done();
 });
 
-test('pulse: true → false, read back as 0 → verified', async () => {
+test('pulse (BIT keys): true → false, read back as 0 → verified', async () => {
   const t = setup();
   await sleep(40);
-  t.cmd('R1', { key: 'REMOTE_ON', value: true, pulseMs: 100, requestId: 'p' });
+  t.cmd('R1', { key: 'BIT1', value: true, pulseMs: 100, requestId: 'p' });
   await t.idle();
   assert.deepEqual(t.writes.map((w) => w[1]), [true, false]);
+  assert.deepEqual(t.writes.map((w) => w[2]), ['Boolean', 'Boolean']);
   const [r] = t.results();
   assert.equal(r.ok, true);
   assert.equal(r.verified, true);
@@ -350,26 +439,26 @@ test('pulse: true → false, read back as 0 → verified', async () => {
 });
 
 test('pulse: uncertain true (timeout) is still reset to false; definite refusal is not', async () => {
-  const t = setup({ results: { [NID('R1', 'REMOTE_ON')]: ['BadTimeout'], [NID('R2', 'REMOTE_ON')]: ['BadInvalidState'] } });
+  const t = setup({ results: { [NID('R1', 'BIT1')]: ['BadTimeout'], [NID('R2', 'BIT1')]: ['BadNotWritable'] } });
   await sleep(40);
-  t.cmd('R1', { key: 'REMOTE_ON', value: true, pulseMs: 100, requestId: 'u' });
-  t.cmd('R2', { key: 'REMOTE_ON', value: true, pulseMs: 100, requestId: 'd' });
+  t.cmd('R1', { key: 'BIT1', value: true, pulseMs: 100, requestId: 'u' });
+  t.cmd('R2', { key: 'BIT1', value: true, pulseMs: 100, requestId: 'd' });
   await t.idle();
   const r = Object.fromEntries(t.results().map((x) => [x.requestId, x]));
   assert.deepEqual(r.u.writes.map((w) => w.value), [true, false]);
   assert.equal(r.u.ok, false);
   assert.equal(r.u.status, 'BadTimeout');
   assert.match(r.u.error, /outcome unknown/);
-  assert.equal(t.bits.get(NID('R1', 'REMOTE_ON')), false);
+  assert.equal(t.bits.get(NID('R1', 'BIT1')), false);
   assert.deepEqual(r.d.writes.map((w) => w.value), [true]);
-  assert.equal(r.d.status, 'BadInvalidState');
+  assert.equal(r.d.status, 'BadNotWritable');
   await t.done();
 });
 
 test('pulse: failed reset is retried', async () => {
-  const t = setup({ results: { [NID('R1', 'REMOTE_STOP')]: ['Good', 'BadCommunicationError', 'Good'] } });
+  const t = setup({ results: { [NID('R1', 'BIT2')]: ['Good', 'BadCommunicationError', 'Good'] } });
   await sleep(40);
-  t.cmd('R1', { key: 'REMOTE_STOP', value: true, pulseMs: 100 });
+  t.cmd('R1', { key: 'BIT2', value: true, pulseMs: 100 });
   await t.idle();
   assert.deepEqual(t.writes.map((w) => w[1]), [true, false, false]);
   assert.equal(t.results()[0].ok, true);
@@ -377,9 +466,9 @@ test('pulse: failed reset is retried', async () => {
 });
 
 test('pulse: bit still reads 1 after reset → one more reset, then reported (verified=false)', async () => {
-  const t = setup({ stuck: new Set([NID('R1', 'REMOTE_ON')]) });
+  const t = setup({ stuck: new Set([NID('R1', 'BIT1')]) });
   await sleep(40);
-  t.cmd('R1', { key: 'REMOTE_ON', value: true, pulseMs: 100 });
+  t.cmd('R1', { key: 'BIT1', value: true, pulseMs: 100 });
   await t.idle();
   const [r] = t.results();
   assert.deepEqual(r.writes.map((w) => w.value), [true, false, false]);
@@ -393,30 +482,30 @@ test('pulse: bit still reads 1 after reset → one more reset, then reported (ve
 test('guard: bit found at 1 after the pulse (late replay) is reset; a level write ends the guard', async () => {
   const t = setup();
   await sleep(40);
-  t.cmd('R1', { key: 'REMOTE_ON', value: true, pulseMs: 100, requestId: 'g' });
+  t.cmd('R1', { key: 'BIT1', value: true, pulseMs: 100, requestId: 'g' });
   await t.idle();
-  t.bits.set(NID('R1', 'REMOTE_ON'), true); // 늦게 도착한 true
+  t.bits.set(NID('R1', 'BIT1'), true); // 늦게 도착한 true
   await sleep(60); // 새 폴링이 1 을 알린다
   t.bridge.guardTick();
   await t.idle();
   const guardRes = t.results().find((r) => r.requestId === 'g#guard1');
   assert.ok(guardRes && guardRes.ok && guardRes.value === false);
-  assert.equal(t.bits.get(NID('R1', 'REMOTE_ON')), false);
+  assert.equal(t.bits.get(NID('R1', 'BIT1')), false);
   assert.equal(t.bridge.counters.guardResets, 1);
 
-  t.cmd('R1', { key: 'REMOTE_ON', value: true, requestId: 'level' }); // 소비자가 레벨로 1 유지
+  t.cmd('R1', { key: 'BIT1', value: true, requestId: 'level' }); // 소비자가 레벨로 1 유지
   await t.idle();
   await sleep(60);
   t.bridge.guardTick();
   await t.idle();
-  assert.equal(t.bits.get(NID('R1', 'REMOTE_ON')), true);
+  assert.equal(t.bits.get(NID('R1', 'BIT1')), true);
   assert.equal(t.bridge.guards.size, 0);
   await t.done();
 });
 
 test('retained command is not executed and is cleared', async () => {
   const t = setup();
-  t.cmd('R1', { key: 'REMOTE_ON', value: true }, true);
+  t.cmd('R1', { key: 'CURRENT_MAX', value: 61.2 }, true);
   await t.idle();
   assert.equal(t.writes.length, 0);
   const clear = t.mqtt.sent.find((m) => m.topic === 'saehan/screw/R1/cmd');
@@ -427,19 +516,19 @@ test('retained command is not executed and is cleared', async () => {
 
 test('duplicate requestId is written once; result re-sent', async () => {
   const t = setup();
-  t.cmd('R1', { key: 'REMOTE_STOP', value: true, requestId: 'dup' });
-  t.cmd('R1', { key: 'REMOTE_STOP', value: true, requestId: 'dup' });
+  t.cmd('R1', { key: 'CURRENT_MAX', value: 61.2, requestId: 'dup' });
+  t.cmd('R1', { key: 'CURRENT_MAX', value: 61.2, requestId: 'dup' });
   await t.idle();
-  t.cmd('R1', { key: 'REMOTE_STOP', value: true, requestId: 'dup' });
+  t.cmd('R1', { key: 'CURRENT_MAX', value: 61.2, requestId: 'dup' });
   assert.equal(t.writes.length, 1);
-  assert.equal(t.results().length, 2);
+  assert.deepEqual(t.results().map((r) => [r.ok, r.value]), [[true, 61.2], [true, 61.2]]);
   await t.done();
 });
 
 test('missing requestId / ts → rejected, nothing written', async () => {
   const t = setup();
-  t.mqtt.emit('message', 'saehan/screw/R1/cmd', Buffer.from(JSON.stringify({ key: 'REMOTE_STOP', value: true, ts: Date.now() })), {});
-  t.mqtt.emit('message', 'saehan/screw/R1/cmd', Buffer.from(JSON.stringify({ key: 'REMOTE_STOP', value: true, requestId: 'x' })), {});
+  t.mqtt.emit('message', 'saehan/screw/R1/cmd', Buffer.from(JSON.stringify({ key: 'DELAY_TIME', value: 100, ts: Date.now() })), {});
+  t.mqtt.emit('message', 'saehan/screw/R1/cmd', Buffer.from(JSON.stringify({ key: 'DELAY_TIME', value: 100, requestId: 'x' })), {});
   await t.idle();
   assert.equal(t.writes.length, 0);
   assert.deepEqual(t.results().map((r) => r.status), ['BadInvalidArgument', 'BadInvalidTimestamp']);
@@ -449,16 +538,16 @@ test('missing requestId / ts → rejected, nothing written', async () => {
 test('per-device order, queue limit, and expiry while queued', async () => {
   const t = setup({ commands: { queuePerDevice: 3 } });
   await sleep(40);
-  t.cmd('R1', { key: 'REMOTE_STOP', value: true, pulseMs: 300, requestId: 'first' });
-  t.cmd('R1', { key: 'REMOTE_ON', value: true, ts: Date.now() - 9800, requestId: 'old' }); // 0.2초 뒤 만료
-  t.cmd('R1', { key: 'REMOTE_ON', value: false, requestId: 'third' });
-  t.cmd('R1', { key: 'REMOTE_ON', value: false, requestId: 'fourth' });
+  t.cmd('R1', { key: 'BIT2', value: true, pulseMs: 300, requestId: 'first' });
+  t.cmd('R1', { key: 'DELAY_TIME', value: 200, ts: Date.now() - 9800, requestId: 'old' }); // 0.2초 뒤 만료
+  t.cmd('R1', { key: 'RPM_MAX', value: 1500, requestId: 'third' });
+  t.cmd('R1', { key: 'RPM_MAX', value: 1600, requestId: 'fourth' });
   await t.idle();
   const r = Object.fromEntries(t.results().map((x) => [x.requestId, x]));
   assert.equal(r.fourth.status, 'BadTooManyOperations');
   assert.equal(r.old.status, 'BadRequestTimeout');
   assert.match(r.old.error, /expired while queued/);
-  assert.deepEqual(t.writes.map((w) => w[0].split('.').pop() + '=' + w[1]), ['REMOTE_STOP=true', 'REMOTE_STOP=false', 'REMOTE_ON=false']);
+  assert.deepEqual(t.writes.map((w) => w[0].split('.').pop() + '=' + w[1]), ['BIT2=true', 'BIT2=false', 'RPM_MAX=1500']);
   assert.equal(t.bridge.counters.expired, 1);
   await t.done();
 });
@@ -472,21 +561,25 @@ test('OPC UA down → BadNotConnected and devices BAD; stalled → UNCERTAIN', a
   t.link.state = 'disconnected';
   t.bridge.onOpcuaState('disconnected', 'lost');
   assert.equal(t.bridge.caches.get('R1').status.quality, 'BAD');
-  t.cmd('R2', { key: 'REMOTE_ON', value: true, pulseMs: 100 });
+  t.cmd('R2', { key: 'BIT1', value: true, pulseMs: 100, requestId: 'pulse' });
+  t.cmd('R2', { key: 'CURRENT_MAX', value: 61.2, requestId: 'set' });
   await t.idle();
-  const [r] = t.results();
-  assert.equal(r.status, 'BadNotConnected');
-  assert.deepEqual(r.writes.map((w) => w.value), [true]); // 보내지 않았으므로 되돌리기도 없음
+  const r = Object.fromEntries(t.results().map((x) => [x.requestId, x]));
+  assert.equal(r.pulse.status, 'BadNotConnected');
+  assert.equal(r.pulse.writes, undefined); // 보내지 않았으므로 되돌리기도 없음
+  assert.equal(r.set.status, 'BadNotConnected');
+  assert.match(r.set.error, /not written/);
+  assert.equal(t.writes.length, 0);
   await t.done();
 });
 
 test('stop: new commands → BadShutdown, running pulse finishes its reset, offline is the last bridge status', async () => {
   const t = setup();
   await sleep(40);
-  t.cmd('R1', { key: 'REMOTE_ON', value: true, pulseMs: 300, requestId: 'inflight' });
+  t.cmd('R1', { key: 'BIT1', value: true, pulseMs: 300, requestId: 'inflight' });
   await sleep(50);
   const stopping = t.bridge.stop();
-  t.cmd('R2', { key: 'REMOTE_STOP', value: true, requestId: 'late' });
+  t.cmd('R2', { key: 'CURRENT_MAX', value: 61.2, requestId: 'late' });
   t.bridge.onOpcuaState('disconnected', 'stopped'); // link.stop() 이 drain 뒤에 불러도 무시돼야
   await stopping;
   const r = Object.fromEntries(t.results().map((x) => [x.requestId, x]));

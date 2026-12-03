@@ -4,6 +4,7 @@
 //         값이 그대로여도 매 주기 읽는다(구독처럼 바뀐 것만 오지 않음) — 한 번의 Read 결과라 설비 값이 같은 시점
 // 복구    node-opcua 자동 재연결(세션 복원). 성공한 읽기 없이 OPCUA_STALL_S → stalled(설비 UNCERTAIN, 쓰기 거절),
 //         OPCUA_WATCHDOG_S → 클라이언트를 버리고 처음부터 다시 연결
+// 쓰기    노드의 DataType 속성을 처음 쓸 때 읽어 두고(연결이 끊기거나 바뀌면 다시 읽음) 그 타입의 Variant 로 쓴다
 'use strict';
 
 const fs = require('fs');
@@ -64,7 +65,8 @@ class OpcuaLink {
     this.ageIdx = 0;
     this.failStreak = 0;
     this.missingLogged = false;
-    // 요청 본문은 한 번만 만든다(매 초 2,979개). 한 설비가 두 요청에 나뉘면 그 사이 Modbus 읽기가 끼어 서로 다른 시점의 값이
+    this.types = new Map(); // nodeId → DataType 이름(쓰기용). 연결이 끊기거나 바뀌면 비운다
+    // 요청 본문은 한 번만 만든다(매 초 3,103개). 한 설비가 두 요청에 나뉘면 그 사이 Modbus 읽기가 끼어 서로 다른 시점의 값이
     // 섞일 수 있으므로 설비 단위로 자른다(각 Read 는 서버에서 한 번에 처리된다)
     this.chunks = [];
     let part = [];
@@ -167,11 +169,13 @@ class OpcuaLink {
     client.on('connection_lost', () => {
       if (!current()) return;
       this.counters.reconnects++;
+      this.types.clear(); // 서버가 재시작되면 주소공간이 바뀌었을 수 있다
       this.setState('disconnected', 'connection lost');
     });
     client.on('connection_reestablished', () => {
       if (!current()) return;
       this.log('info', '[opcua] connection re-established — polling resumes');
+      this.types.clear();
       this.lastActivity = Date.now();
       this.setState('connected');
     });
@@ -280,6 +284,7 @@ class OpcuaLink {
     this.client = null;
     this.session = null;
     this.monitored = 0;
+    this.types.clear();
     this.poller.reset(); // 끝나지 않은 읽기가 남아 있어도 새 연결에서 바로 읽게
     this.lastActivity = 0;
     if (session) await withTimeout(session.close(true), 5000, 'session.close').catch(() => {});
@@ -294,16 +299,42 @@ class OpcuaLink {
     this.setState('disconnected', 'stopped');
   }
 
-  // BIT 필드 쓰기. 반환: StatusCode 이름(Good, BadInvalidState …)
-  async writeBool(nodeId, value, timeoutMs) {
+  // 노드의 DataType 이름(Boolean·UInt16·UInt32·Double …). 반환: { dataType } | { status } — status 면 아무것도 쓰지 않은 것
+  async dataTypeOf(nodeId, timeoutMs) {
+    if (this.state !== 'connected' || !this.session) return { status: 'BadNotConnected' };
+    const hit = this.types.get(nodeId);
+    if (hit) return { dataType: hit };
+    const session = this.session;
+    try {
+      const dv = await withTimeout(session.read({ nodeId, attributeId: opcua.AttributeIds.DataType }), timeoutMs, 'read DataType');
+      const sc = dv.statusCode ? dv.statusCode.name : 'Good';
+      if (sc !== 'Good') return { status: sc };
+      const id = dv.value && dv.value.value; // DataType 노드 NodeId — 기본 타입은 ns=0;i=<DataType 번호>
+      const name = id && id.namespace === 0 && typeof id.value === 'number' ? opcua.DataType[id.value] : undefined;
+      if (!name) {
+        this.log('warn', `[opcua] ${nodeId} DataType ${id ? id.toString() : '?'} is not a built-in type`);
+        return { status: 'BadTypeMismatch' };
+      }
+      if (this.session === session) this.types.set(nodeId, name);
+      return { dataType: name };
+    } catch (err) {
+      this.log('warn', `[opcua] read DataType ${nodeId} failed: ${err.message}`);
+      return { status: err.timeout ? 'BadTimeout' : 'BadCommunicationError' };
+    }
+  }
+
+  // 값 쓰기(dataType = dataTypeOf 로 확인한 타입 이름). 반환: StatusCode 이름(Good, BadNotWritable …)
+  async write(nodeId, dataType, value, timeoutMs) {
     if (this.state !== 'connected' || !this.session) return 'BadNotConnected';
+    const dt = opcua.DataType[dataType];
+    if (typeof dt !== 'number') return 'BadTypeMismatch';
     this.counters.writes++;
     try {
       const sc = await withTimeout(
         this.session.write({
           nodeId,
           attributeId: opcua.AttributeIds.Value,
-          value: { value: { dataType: opcua.DataType.Boolean, value: Boolean(value) } },
+          value: { value: { dataType: dt, value } },
         }),
         timeoutMs,
         'write',

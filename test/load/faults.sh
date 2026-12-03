@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 장애 시나리오 — ⚠ 시뮬레이터 스택(docker-compose.yml) 시험 서버 전용. 실제 PLC 가 붙은 서버에서 실행하지 말 것.
+# 장애 시나리오 — ⚠ 시뮬레이터 스택(docker-compose.yml) 전용.
 #   범위: Modbus TCP → Node-RED(OPC UA 서버) → opcua-client 경로. MQTT(EMQX 접속·발행·구독) 장애는 넣지 않는다.
 #   PLC 일부 정지·무응답 → PLC 망 단절 → Node-RED 일시정지·재시작 (약 10분)
 # 각 단계의 시작·끝을 $1(events.jsonl)에 남긴다. test/load/run.sh 가 실행한다. 단계 사이는 SETTLE_S(90)초 대기.
 set -uo pipefail
 EV=${1:?usage: faults.sh events.jsonl}
 SIM=${SIM_URL:-http://127.0.0.1:18080}
-NR_IP=${NODERED_PLC_IP:-150.100.10.251} # Node-RED 의 PLC 망 주소(docker-compose.yml plcnet)
+NR_IP=${NODERED_PLC_IP:-150.100.20.251} # Node-RED 의 PLC 망 주소(docker-compose.yml plcnet)
 SETTLE=${SETTLE_S:-90}
 DOWN_TAGS=${DOWN_TAGS:-R11 R12 R13 R14 R15 H2 H3 H4 H5 H6}
 HUNG_TAGS=${HUNG_TAGS:-R16 R17 R18 R19 R21 H7 H8 H9 H10 H11}

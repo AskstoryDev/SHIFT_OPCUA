@@ -1,6 +1,6 @@
 // ─ 환경변수 → 설정 (검증 포함) ─────────────────────────────────────────────
 // 배치
-//   BIND_MODE=ip   (기본) 설비마다 레지스트리의 실제 IP:502 에 바인드 → Node-RED가 현장과 같은 주소로 폴링.
+//   BIND_MODE=ip   (기본) 설비마다 레지스트리의 IP:502 에 바인드 → Node-RED가 그 IP 로 폴링.
 //                  ADD_IP_ALIASES=1 이면 시작 시 컨테이너 인터페이스에 IP 별칭 추가(cap_add NET_ADMIN, root).
 //   BIND_MODE=port 0.0.0.0:simPort(15001~) — 별칭 없이 단순하게(로컬 개발용)
 'use strict';

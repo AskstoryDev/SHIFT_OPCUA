@@ -4,7 +4,9 @@
 // 쓰기 안전장치
 //   · 명령은 requestId·ts 필수, 받을 때와 실행 직전 두 번 나이 확인(대기열에서 오래 기다린 지령은 쓰지 않음)
 //   · 같은 설비는 도착 순서대로 하나씩, 같은 requestId 는 한 번만
-//   · 펄스: true 의 결과가 '확실히 안 쓰임'이 아니면(Good·시간 초과 등) 반드시 false 로 되돌리고,
+//   · 값은 실제값. 서버 노드의 DataType 을 읽어 프로파일이 기대하는 타입(배율 필드 Double, WORD UInt16, DWORD UInt32,
+//     BIT Boolean)과 같을 때만 그 타입으로 쓴다 — 다르면 Node-RED 와 브리지의 profiles.json 이 어긋난 것이라 쓰지 않는다
+//   · 펄스(BIT 키만): true 의 결과가 '확실히 안 쓰임'이 아니면(Good·시간 초과 등) 반드시 false 로 되돌리고,
 //           다음 폴링에서 0 인지 되읽어 확인(verified). 이후 CMD_GUARD_S 동안 그 비트가 1 로 읽히면 다시 false
 //   · 종료 시 새 명령은 BadShutdown, 실행 중인 명령(펄스 되돌리기 포함)은 끝날 때까지 기다린다
 //
@@ -39,7 +41,7 @@ const NOT_APPLIED = new Set([
   'BadNotConnected', // 브리지가 보내지 않음
   'BadNotWritable',
   'BadUserAccessDenied',
-  'BadInvalidState', // 원격 불가 상태 — 서버가 미리 거절
+  'BadInvalidState', // 서버가 상태를 보고 미리 거절
   'BadOutOfRange',
   'BadTypeMismatch',
   'BadTooManyOperations',
@@ -48,8 +50,10 @@ const NOT_APPLIED = new Set([
 ]);
 
 class Bridge {
-  constructor({ cfg, devices, link, log, now = Date.now, version = '', subRetryMs = SUB_RETRY_MS, subRetryMaxMs = SUB_RETRY_MAX_MS, reconnectDrainMs = RECONNECT_DRAIN_MS, authReconnectWaitMs = AUTH_RECONNECT_WAIT_MS }) {
+  // fields = commandFields() 결과(허용 키 → { type, scale?, dataType })
+  constructor({ cfg, devices, fields, link, log, now = Date.now, version = '', subRetryMs = SUB_RETRY_MS, subRetryMaxMs = SUB_RETRY_MAX_MS, reconnectDrainMs = RECONNECT_DRAIN_MS, authReconnectWaitMs = AUTH_RECONNECT_WAIT_MS }) {
     this.cfg = cfg;
+    this.fields = fields;
     this.link = link;
     this.log = log;
     this.now = now;
@@ -307,7 +311,7 @@ class Bridge {
       retain: Boolean(packet && packet.retain),
       now,
       tags: this.tags,
-      allowedKeys: cc.allowedKeys,
+      fields: this.fields,
       maxAgeS: cc.maxAgeS,
       maxSkewS: cc.maxSkewS,
     });
@@ -344,7 +348,7 @@ class Bridge {
     this.enqueue({ ...cmd, deadline: cmd.tsMs + cc.maxAgeS * 1000 }, k);
   }
 
-  // 설비별 순차 실행(같은 설비의 ON/STOP 순서 보장), 대기열 초과는 거부
+  // 설비별 순차 실행(같은 설비의 쓰기 순서 보장), 대기열 초과는 거부
   enqueue(cmd, k) {
     let q = this.queues.get(cmd.tag);
     if (!q) this.queues.set(cmd.tag, (q = { depth: 0, tail: Promise.resolve() }));
@@ -371,16 +375,28 @@ class Bridge {
     const gk = `${cmd.tag}|${cmd.key}`;
     const nodeId = this.nodeIdOf(cmd.tag, cmd.key);
     const to = this.cfg.opcua.writeTimeoutMs;
+    const type = this.fields[cmd.key].dataType;
+
+    // 노드의 실제 DataType(링크가 연결마다 처음 쓸 때 읽어 둔다). 못 읽었거나 기대와 다르면 아무것도 쓰지 않는다
+    const node = await this.link.dataTypeOf(nodeId, to);
+    if (node.status) {
+      const why = node.status === 'BadNodeIdUnknown' ? `${cmd.key} is not on ${cmd.tag} (no such OPC UA node)` : `node DataType not read (${node.status})`;
+      return { ...cmd, ok: false, status: node.status, error: `${why} — not written` };
+    }
+    if (node.dataType !== type) {
+      this.log('error', `[cmd] ${nodeId} is ${node.dataType} on the server, profile expects ${type} — check that Node-RED and the bridge use the same profiles.json`);
+      return { ...cmd, ok: false, status: 'BadTypeMismatch', error: `OPC UA node is ${node.dataType}, profile expects ${type} — not written` };
+    }
 
     if (!cmd.pulseMs) {
       if (!cmd.internal) this.guards.delete(gk); // 소비자가 레벨로 직접 다루기 시작 → 펄스 감시 해제
-      const st = await this.link.writeBool(nodeId, cmd.value, to);
+      const st = await this.link.write(nodeId, type, cmd.value, to);
       const res = { ...cmd, ok: st === 'Good', status: st };
       if (st !== 'Good' && !NOT_APPLIED.has(st)) res.error = 'outcome unknown — the value may still be applied';
       return res;
     }
 
-    const first = await this.link.writeBool(nodeId, true, to);
+    const first = await this.link.write(nodeId, type, true, to);
     const writes = [{ value: true, status: first }];
     if (NOT_APPLIED.has(first)) return { ...cmd, ok: false, status: first, writes };
     if (first === 'Good') await sleep(cmd.pulseMs);
@@ -417,7 +433,7 @@ class Bridge {
     let st = 'BadUnexpectedError';
     for (let i = 0; i < tries; i++) {
       if (i) await sleep(1000);
-      st = await this.link.writeBool(nodeId, false, this.cfg.opcua.writeTimeoutMs);
+      st = await this.link.write(nodeId, 'Boolean', false, this.cfg.opcua.writeTimeoutMs);
       writes.push({ value: false, status: st });
       if (st === 'Good') break;
     }

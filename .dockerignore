@@ -3,6 +3,5 @@
 test/node_modules
 .env
 *.md
-tools/*.py
 tls/
 .git

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // flows.json 생성기 — 설비 레지스트리(config/devices.json) → node-red-contrib-modbus 플로우.
 //
-// 설비마다:  modbus-client(설정 노드, 설비 IP:502)  +  Modbus-Read(FC03 블록, 주기 POLL_MS)  +  Modbus-Flex-Write(FC06/FC16)
+// 설비마다:  modbus-client(설정 노드, 설비 IP:502)  +  Modbus-Read(FC03, 프로파일 읽기 블록마다 1개, 모두 주기 POLL_MS)
+//            +  Modbus-Flex-Write(FC06/FC16). 블록은 40000~40011 과 43000~ 두 구간 → [수집]이 설비별로 합친다.
 // 공용:      [수집] Read 결과 → 설비 상태 / [쓰기 분배] OPC UA·HTTP 쓰기 → 해당 설비 Flex-Write / [쓰기 결과]
 //            OPC UA Flex Server(주소공간은 nodered/lib/opcua-space.js) / HTTP /saehan/*
 //
@@ -62,7 +63,7 @@ global.get('saehan').setWriteSink((req) => {
     node.send(out);
 });`;
 const DISPATCH_STOP = `global.get('saehan').setWriteSink(null);`;
-const DISPATCH_FUNC = `// 입력 msg 로도 쓸 수 있다: msg.payload = { tag: 'R1', key: 'REMOTE_ON', value: 1 }
+const DISPATCH_FUNC = `// 입력 msg 로도 쓸 수 있다: msg.payload = { tag: 'R1', key: 'CURRENT_MAX', value: 61.2 }  (값은 실제값)
 const { tag, key, value } = msg.payload || {};
 global.get('saehan').write(tag, key, value).then(
     () => node.log('write ' + tag + '.' + key + '=' + value + ' ok'),
@@ -91,10 +92,11 @@ const DEVICE_FUNC = `const d = global.get('saehan').device(msg.req.params.tag);
 msg.statusCode = d ? 200 : 404;
 msg.payload = d || { error: 'unknown device ' + msg.req.params.tag };
 return msg;`;
-const WRITE_HTTP_FUNC = `// POST /saehan/write  {"tag":"R1","key":"REMOTE_ON","value":1}  → Modbus 쓰기 완료 후 응답
+const WRITE_HTTP_FUNC = `// POST /saehan/write  {"tag":"R1","key":"CURRENT_MAX","value":61.2}  → Modbus 쓰기 완료 후 응답
+// value 는 실제값(CURRENT_MAX 61.2 A → PLC 6120). 쓸 수 있는 것은 RW 설정값뿐
 const S = global.get('saehan');
 const { tag, key, value } = msg.payload || {};
-const codes = { offline: 503, comm: 503, timeout: 504, 'queue-full': 429, 'read-only': 400, 'not-permitted': 403, 'not-ready': 409, 'bad-value': 400, 'unknown-field': 400, 'unknown-device': 404 };
+const codes = { offline: 503, comm: 503, timeout: 504, 'queue-full': 429, 'read-only': 400, 'not-permitted': 403, 'bad-value': 400, 'unknown-field': 400, 'unknown-device': 404 };
 S.write(tag, key, value).then(
     () => { msg.statusCode = 200; msg.payload = { ok: true, tag, key, value }; node.send(msg); },
     (err) => { msg.statusCode = codes[err.code] || 500; msg.payload = { ok: false, code: err.code, error: err.message }; node.send(msg); }
@@ -110,13 +112,13 @@ nodes.push({
   type: 'tab',
   label: `SAEHAN Modbus TCP (${N}대 · 생성)`,
   disabled: false,
-  info: `config/devices.json 에서 생성(nodered/tools/build-flows.js). 설비마다 modbus-client + Modbus-Read + Modbus-Flex-Write.\n` +
+  info: `config/devices.json 에서 생성(nodered/tools/build-flows.js). 설비마다 modbus-client + 읽기 블록별 Modbus-Read + Modbus-Flex-Write.\n` +
     `에디터에서 고친 내용은 컨테이너 재시작 시 다시 생성되며 덮어써진다(FLOWS_GENERATE=0 이면 유지). 설비 추가·IP 변경은 devices.json 에서.`,
   env: [],
 });
 nodes.push({
   id: id('comment-mb'), type: 'comment', z: TAB_MB,
-  name: `설비 ${N}대 · FC03 ${POLL_MS}ms · ${TARGET_MODE === 'ip' ? '설비 IP:502' : SIM_HOST + ':simPort'} · timeout ${TIMEOUT_MS}ms`,
+  name: `설비 ${N}대 · FC03 블록별 ${POLL_MS}ms · ${TARGET_MODE === 'ip' ? '설비 IP:502' : SIM_HOST + ':simPort'} · timeout ${TIMEOUT_MS}ms`,
   info: '', x: 260, y: 30, wires: [],
 });
 
@@ -136,20 +138,23 @@ devices.forEach((d, i) => {
     tcpHost: host, tcpPort: String(port), tcpType: 'DEFAULT',
     serialPort: '/dev/ttyUSB', serialType: 'RTU-BUFFERD', serialBaudrate: '9600', serialDatabits: '8', serialStopbits: '1',
     serialParity: 'none', serialConnectionDelay: '100', serialAsciiResponseStartDelimiter: '0x3A',
-    unit_id: String(d.unitId || 1), commandDelay: '1', clientTimeout: String(TIMEOUT_MS),
+    unit_id: String(d.unitId ?? 1), commandDelay: '1', clientTimeout: String(TIMEOUT_MS),
     reconnectOnTimeout: true, reconnectTimeout: String(RECONNECT_MS), parallelUnitIdsAllowed: true, maxQueueDepth: String(QUEUE_DEPTH),
     showErrors: false, showWarnings: false, showLogs: false,
   });
+  // 읽기 블록마다 Modbus-Read 1개(topic "<TAG>|<블록 순번>"), 모두 같은 주기. 이름의 D 구간은 프로파일 기준
+  const pBlocks = profiles.profiles[d.profile].blocks;
   map.blocksOf(d, profiles).forEach((b, bi) => {
     const rid = id(`rd-${d.tag}-${bi}`);
     readIds.push(rid);
+    const range = `D${pBlocks[bi].d}~${pBlocks[bi].d + b.len - 1}`;
     nodes.push({
-      id: rid, type: 'modbus-read', z: TAB_MB, name: `${d.tag} ${d.name}${d.writable === false ? ' (읽기)' : ''}`.slice(0, 44), topic: `${d.tag}|${bi}`,
+      id: rid, type: 'modbus-read', z: TAB_MB, name: `${`${d.tag} ${d.name}`.slice(0, 24)} ${range}${d.writable === false ? ' (읽기)' : ''}`, topic: `${d.tag}|${bi}`,
       showStatusActivities: false, logIOActivities: false, showErrors: false, showWarnings: false,
       unitid: '', dataType: 'HoldingRegister', adr: String(b.addr), quantity: String(b.len),
       rate: String(POLL_MS), rateUnit: 'ms', delayOnStart: false, enableDeformedMessages: false, startDelayTime: '',
       server: cli, useIOFile: false, ioFile: '', useIOForPayload: false, emptyMsgOnFail: true,
-      x: 200 + bi * 260, y, wires: [[ingestId], []],
+      x: 220 + bi * 340, y, wires: [[ingestId], []],
     });
   });
   const wid = id(`wr-${d.tag}`);
@@ -158,20 +163,20 @@ devices.forEach((d, i) => {
     id: wid, type: 'modbus-flex-write', z: TAB_MB, name: `${d.tag} 쓰기`,
     showStatusActivities: false, showErrors: false, showWarnings: false,
     server: cli, emptyMsgOnFail: true, keepMsgProperties: true, delayOnStart: false, startDelayTime: '',
-    x: 1060, y, wires: [[resultId], []],
+    x: 1300, y, wires: [[resultId], []],
   });
 });
 const midY = 80 + Math.floor(N / 2) * ROW;
 nodes.push(
-  fn(ingestId, TAB_MB, '수집 → 설비 상태', INGEST_FUNC, 560, 80, [], { initialize: INGEST_INIT, finalize: INGEST_STOP }),
-  fn(dispatchId, TAB_MB, `쓰기 분배 (${N} 출력)`, DISPATCH_FUNC, 800, midY, devices.map((_, i) => [writeIds[i]]), {
+  fn(ingestId, TAB_MB, '수집 → 설비 상태', INGEST_FUNC, 860, 80, [], { initialize: INGEST_INIT, finalize: INGEST_STOP }),
+  fn(dispatchId, TAB_MB, `쓰기 분배 (${N} 출력)`, DISPATCH_FUNC, 1060, midY, devices.map((_, i) => [writeIds[i]]), {
     outputs: N, initialize: DISPATCH_INIT, finalize: DISPATCH_STOP,
   }),
-  fn(resultId, TAB_MB, '쓰기 결과', WRITE_RESULT_FUNC, 1320, midY, []),
-  { id: id('catch-write'), type: 'catch', z: TAB_MB, name: '쓰기 노드 오류', scope: writeIds, uncaught: false, x: 1110, y: 40, wires: [[resultId]] },
-  { id: id('catch-mb'), type: 'catch', z: TAB_MB, name: '기타 오류', scope: null, uncaught: true, x: 560, y: 30, wires: [[id('debug-mb')]] },
+  fn(resultId, TAB_MB, '쓰기 결과', WRITE_RESULT_FUNC, 1540, midY, []),
+  { id: id('catch-write'), type: 'catch', z: TAB_MB, name: '쓰기 노드 오류', scope: writeIds, uncaught: false, x: 1350, y: 40, wires: [[resultId]] },
+  { id: id('catch-mb'), type: 'catch', z: TAB_MB, name: '기타 오류', scope: null, uncaught: true, x: 860, y: 30, wires: [[id('debug-mb')]] },
   { id: id('debug-mb'), type: 'debug', z: TAB_MB, name: '오류 로그', active: true, tosidebar: true, console: true, tostatus: false,
-    complete: 'true', targetType: 'full', statusVal: '', statusType: 'auto', x: 760, y: 30, wires: [] },
+    complete: 'true', targetType: 'full', statusVal: '', statusType: 'auto', x: 1060, y: 30, wires: [] },
 );
 
 // ── 탭 2: OPC UA · HTTP ─────────────────────────────────────

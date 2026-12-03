@@ -5,6 +5,11 @@
 //
 //   Modbus-Read(topic "<TAG>|<블록>") ──▶ [수집] ingest()          → DeviceState.values / quality
 //   OPC UA·HTTP write() ──▶ writeSink ──▶ [쓰기 분배] ──▶ Modbus-Flex-Write(topic "w:<id>") ──▶ [쓰기 결과] writeDone()
+//
+// 블록: 프로파일의 읽기 구간(40000~40011, 43000~)마다 Modbus-Read 가 하나씩 같은 주기로 읽는다. 블록마다 마지막 데이터와
+//   마지막 성공 시각을 두고, 모든 블록이 한 번씩 들어온 뒤부터 합쳐서 해석한다. 품질·타임스탬프는 가장 오래된 블록 기준.
+// 값:   raw = PLC 원시값(비트 read-modify-write 와 내부 판단용), values = 실제값(map.toEng, OPC UA·HTTP 로 나가는 값).
+//   쓰기 값도 실제값으로 받는다(CURRENT_MAX 61.2 → PLC 6120).
 'use strict';
 
 const path = require('path');
@@ -14,7 +19,7 @@ const { buildAddressSpace: build } = require('./opcua-space');
 class WriteError extends Error {
   constructor(code, message) {
     super(message);
-    this.code = code; // offline | comm | timeout | queue-full | read-only | not-permitted | not-ready | bad-value | unknown-field | unknown-device
+    this.code = code; // offline | comm | timeout | queue-full | read-only | not-permitted | bad-value | unknown-field | unknown-device
   }
 }
 
@@ -51,9 +56,11 @@ class DeviceState {
     this.rt = rt;
     this.fields = map.fieldsOf(device, profiles, { policy: opts.writePolicy });
     this.fieldByKey = Object.fromEntries(this.fields.map((f) => [f.key, f]));
-    this.blocks = map.blocksOf(device, profiles).map((b) => ({ ...b, data: null }));
-    this.values = null;
-    this.lastGood = 0;
+    // 블록별 마지막 데이터·성공 시각·오류. ok=false 는 마지막 읽기가 실패한 블록
+    this.blocks = map.blocksOf(device, profiles).map((b) => ({ ...b, data: null, lastGood: 0, ok: true, error: null }));
+    this.raw = null; // PLC 원시값
+    this.values = null; // 실제값
+    this.lastGood = 0; // 가장 오래된 블록의 마지막 성공 시각(= sourceTimestamp)
     this.lastMsg = 0;
     this.lastError = null;
     this.state = 'init'; // init | online | offline
@@ -61,27 +68,36 @@ class DeviceState {
     this.stats = { reads: 0, readErrors: 0, writes: 0, writeErrors: 0 };
   }
 
-  // Modbus-Read 결과 1건. error 가 있으면(emptyMsgOnFail) 통신 실패.
+  // Modbus-Read 결과 1건(블록 1개). error 가 있으면(emptyMsgOnFail) 통신 실패.
   ingest(blockIndex, payload, error, now) {
     this.lastMsg = now;
     const b = this.blocks[blockIndex];
     if (!b) return;
     if (error || !Array.isArray(payload) || payload.length !== b.len) {
       this.stats.readErrors++;
-      const msg = error ? error.message || String(error) : `bad payload (${Array.isArray(payload) ? payload.length : typeof payload})`;
-      if (this.state !== 'offline' || this.lastError !== msg) this.rt.log(`[modbus] ${this.tag} ${this.device.ip} ${msg}`);
-      this.state = 'offline';
-      this.lastError = msg;
-      return;
+      const msg = `HR ${b.addr}~${b.addr + b.len - 1}: ${error ? error.message || String(error) : `bad payload (${Array.isArray(payload) ? payload.length : typeof payload})`}`;
+      if (b.ok || b.error !== msg) this.rt.log(`[modbus] ${this.tag} ${this.device.ip} ${msg}`);
+      b.ok = false;
+      b.error = msg;
+    } else {
+      this.stats.reads++;
+      b.data = payload;
+      b.lastGood = now;
+      if (!b.ok) this.rt.log(`[modbus] ${this.tag} HR ${b.addr}~${b.addr + b.len - 1} recovered`);
+      b.ok = true;
+      b.error = null;
+      if (this.blocks.every((x) => x.data)) this.decode();
     }
-    b.data = payload;
-    if (this.blocks.some((x) => !x.data)) return; // 다중 블록이면 모두 한 번은 받아야 해석
-    this.values = map.decodeBlocks(this.fields, this.blocks, this.opts.wordOrder);
-    if (this.state === 'offline') this.rt.log(`[modbus] ${this.tag} recovered`);
-    this.state = 'online';
-    this.lastGood = now;
-    this.lastError = null;
-    this.stats.reads++;
+    const failed = this.blocks.find((x) => !x.ok);
+    this.lastError = failed ? failed.error : null;
+    this.state = failed ? 'offline' : this.raw ? 'online' : 'init';
+    this.lastGood = this.blocks.every((x) => x.lastGood) ? Math.min(...this.blocks.map((x) => x.lastGood)) : 0;
+  }
+
+  // 모든 블록의 최신 데이터를 합쳐 원시값·실제값 갱신
+  decode() {
+    this.raw = map.decodeBlocks(this.fields, this.blocks, this.opts.wordOrder);
+    this.values = Object.fromEntries(this.fields.map((f) => [f.key, map.toEng(f, this.raw[f.key])]));
   }
 
   word(addr) {
@@ -89,7 +105,8 @@ class DeviceState {
     return undefined;
   }
 
-  // GOOD: 최근 읽기 성공 / UNCERTAIN: 3주기 넘게 새 값 없음 / BAD: 통신 실패 또는 12주기 넘게 무소식
+  // 모든 블록에 같은 규칙: GOOD = 전 블록 최근 읽기 성공 / UNCERTAIN = 어느 블록이든 3주기 넘게 새 값 없음
+  // BAD = 어느 블록이든 마지막 읽기 실패 또는 12주기 넘게 무소식, 아직 한 번도 못 읽은 블록이 있음
   quality(now = Date.now()) {
     if (!this.lastGood || this.state !== 'online') return 'BAD';
     const age = now - this.lastGood;
@@ -98,26 +115,23 @@ class DeviceState {
     return age > stale ? 'UNCERTAIN' : 'GOOD';
   }
 
+  // value = 실제값(배율 필드는 61.2 처럼 소수, 그 외 정수). 원시값 변환·범위 검사는 map.encodeWrite
   write(key, value) {
     const f = this.fieldByKey[key];
     if (!f) return Promise.reject(new WriteError('unknown-field', `${this.tag}: no field ${key} in profile ${this.device.profile}`));
     if (f.access !== 'RW') return Promise.reject(new WriteError('read-only', `${this.tag}.${key} is read-only`));
     if (!f.writable) {
-      const why = this.device.writable === false ? `AI 메모리 테이블 ${this.device.mapStatus}` : 'remote RUN not available on this equipment';
+      const why = this.opts.writePolicy === 'none' ? 'all writes off' : `AI 메모리 테이블 ${this.device.mapStatus || '-'}`;
       return Promise.reject(new WriteError('not-permitted', `${this.tag}.${key} write not permitted (${why}, WRITE_POLICY=${this.opts.writePolicy})`));
     }
     let req;
     try {
-      // BIT 는 마지막으로 읽은 워드에서 해당 비트만 바꿔 FC06 (이 맵의 비트 워드는 bit0 만 사용)
+      // BIT 는 마지막으로 읽은 워드에서 해당 비트만 바꿔 FC06 (지금 맵에는 쓰기 BIT 가 없다)
       req = map.encodeWrite(f, value, { currentWord: this.word(f.addr) || 0, wordOrder: this.opts.wordOrder });
     } catch (err) {
       return Promise.reject(new WriteError('bad-value', err.message));
     }
     if (this.quality() === 'BAD') return Promise.reject(new WriteError('offline', `${this.tag} is offline`));
-    // 리모트 컨트롤 시작은 PLC 가 원격 가능(REMOTE_CONTROL_ON=1)을 표시할 때만 — PLC 와 같은 조건을 미리 걸러 준다
-    if (key === 'REMOTE_ON' && req.values[0] & (1 << f.bit) && this.values && this.values.REMOTE_CONTROL_ON === 0) {
-      return Promise.reject(new WriteError('not-ready', `${this.tag}: REMOTE CONTROL ON is 0 (PLC not in remote mode)`));
-    }
     if (this.pending >= this.opts.maxPendingWrites) return Promise.reject(new WriteError('queue-full', `${this.tag} write queue full`));
     return this.rt.dispatchWrite(this, f, req).then(
       () => {
@@ -129,7 +143,7 @@ class DeviceState {
             if (b.data && a >= b.addr && a < b.addr + b.len) b.data[a - b.addr] = v;
           }
         });
-        if (this.values) this.values = map.decodeBlocks(this.fields, this.blocks, this.opts.wordOrder);
+        if (this.raw) this.decode();
       },
       (err) => {
         this.stats.writeErrors++;
@@ -150,6 +164,12 @@ class DeviceState {
       lastGood: this.lastGood ? new Date(this.lastGood).toISOString() : null,
       lastError: this.lastError,
       values: this.values,
+      blocks: this.blocks.map((b) => ({
+        addr: b.addr,
+        len: b.len,
+        lastGood: b.lastGood ? new Date(b.lastGood).toISOString() : null,
+        error: b.ok ? null : b.error,
+      })),
       stats: { ...this.stats },
     };
   }
@@ -190,7 +210,7 @@ const rt = {
       state.pending++;
       const payload = {
         fc: req.fc,
-        unitid: state.device.unitId || 1,
+        unitid: state.device.unitId ?? 1,
         address: req.addr,
         quantity: req.values.length,
         value: req.fc === 6 ? req.values[0] : req.values,

@@ -4,7 +4,7 @@
 # 왜 필요한가: iiot-opcua 4.1.2 가 쓰는 node-opcua 2.81(node-opcua-pki 2.x)은 인증서를 자동 생성할 때
 # OpenSSL 3 에서 'authorityKeyIdentifier = keyid,issuer' 오류로 실패한다(Node-RED Alpine 이미지·macOS
 # Homebrew 모두 OpenSSL 3). 인증서가 없으면 OPC UA 서버가 기동하지 않으므로 미리 만들어 둔다.
-# (기존 Pipeline 프로젝트의 fix-certificate.sh 와 같은 문제 — 여기서는 컨테이너 시작 시 자동)
+# 컨테이너가 시작할 때 진입점(nodered/docker-entrypoint.sh)이 실행한다.
 #
 # 사용: gen-opcua-cert.sh <PKI 루트> <applicationUri> [DNS또는IP ...]
 #   예) gen-opcua-cert.sh ~/.config/node-opcua-default-nodejs/PKI urn:saehan-opcua:NodeRED-IIoT-Flex-Server-4840 saehan-opcua localhost 127.0.0.1

@@ -7,7 +7,7 @@ const mqtt = require('mqtt');
 const { loadConfig } = require('./config');
 const { OpcuaLink, buildItems } = require('./opcua');
 const { Bridge } = require('./bridge');
-const { checkAllowedKeys } = require('./commands');
+const { commandFields } = require('./commands');
 
 const map = require(process.env.SAEHAN_MAP || path.join(__dirname, '..', '..', 'config', 'map.js'));
 const version = require('../package.json').version;
@@ -25,7 +25,7 @@ function main() {
   const { registry, profiles } = map.loadAll({ registryPath: cfg.registryPath, profilesPath: cfg.profilesPath });
   const devices = map.selectDevices(registry, { filter: cfg.deviceFilter, scope: cfg.scope });
   if (!devices.length) throw new Error('no devices selected (DEVICE_FILTER / SCOPE)');
-  checkAllowedKeys(cfg.commands.allowedKeys, profiles);
+  const fields = commandFields(cfg.commands.allowedKeys, profiles); // RW 필드가 아니면 기동 실패
 
   const items = buildItems(devices, profiles, map, cfg.opcua);
   let bridge;
@@ -37,7 +37,7 @@ function main() {
     onState: (state, reason) => bridge.onOpcuaState(state, reason),
     onTick: (at) => bridge.onTick(at),
   });
-  bridge = new Bridge({ cfg, devices, link, log, version });
+  bridge = new Bridge({ cfg, devices, fields, link, log, version });
 
   log('info', `[bridge] v${version} devices=${devices.length} items=${items.length} poll=${cfg.opcua.pollMs}ms data=${cfg.mqtt.dataOnChange ? 'on-change' : 'every-poll'} prefix=${cfg.mqtt.prefix} cmdKeys=${cfg.commands.allowedKeys.join(',')}`);
 

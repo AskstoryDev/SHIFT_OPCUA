@@ -5,6 +5,7 @@ const os = require('os');
 const crypto = require('crypto');
 
 const TOPIC = /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/; // EMQX 진입점과 같은 문자 집합, 와일드카드·빈 단계 금지
+const DEFAULT_CMD_KEYS = 'CURRENT_MAX,CURRENT_MIN,RPM_MAX,RPM_MIN,CAN_SET_QTY,CAN_A_SET_QTY,CAN_B_SET_QTY,DELAY_TIME';
 
 function raw(name) {
   const v = process.env[name];
@@ -83,7 +84,8 @@ function loadConfig() {
       dataOnChange: bool('MQTT_DATA_ON_CHANGE', false),
     },
     commands: {
-      allowedKeys: (raw('CMD_ALLOWED_KEYS') || 'REMOTE_ON,REMOTE_STOP').split(',').map((s) => s.trim()).filter(Boolean),
+      // AI 가 쓰는 설정값(프로파일 RW 필드만 — 기동 시 검사). 그 설비 프로파일에 없는 키는 서버가 BadNodeIdUnknown
+      allowedKeys: (raw('CMD_ALLOWED_KEYS') || DEFAULT_CMD_KEYS).split(',').map((s) => s.trim()).filter(Boolean),
       maxAgeS: num('CMD_MAX_AGE_S', 10, 1, 3600), // ts 기준 유효시간(받을 때·실행 직전 모두 확인)
       maxSkewS: num('CMD_MAX_CLOCK_SKEW_S', 5, 0, 60), // ts 가 이만큼보다 미래면 거부
       dedupeS: num('CMD_DEDUPE_S', 60, 1, 3600),
@@ -106,4 +108,4 @@ function loadConfig() {
   return cfg;
 }
 
-module.exports = { loadConfig };
+module.exports = { loadConfig, DEFAULT_CMD_KEYS };

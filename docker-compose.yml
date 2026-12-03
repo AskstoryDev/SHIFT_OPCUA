@@ -5,12 +5,11 @@
 #   cp .env.example .env            # 값 채우기(MQTT 비밀번호·EMQX 쿠키/대시보드 비밀번호는 필수)
 #   docker compose up -d --build
 #   docker compose logs -f nodered       # "[flows] … 124 devices" / "SAEHAN address space: 124 devices, … variables"
-#   docker compose logs -f opcua-client  # "[opcua] … polling 2979 variables every 1000ms" / "[mqtt] connected"
+#   docker compose logs -f opcua-client  # "[opcua] … polling 3103 variables every 1000ms" / "[mqtt] connected"
 #
-# 시뮬레이터는 레지스트리의 *실제 PLC IP*(150.100.10.x:502)를 컨테이너 안 IP 별칭으로 재현한다 → Node-RED 설정이 현장과 같다.
+# 시뮬레이터는 레지스트리의 설비 IP(150.100.20.x:502)를 컨테이너 안 IP 별칭으로 재현한다 → Node-RED 는 그 IP:502 를 그대로 폴링한다.
 #
-# ⚠ 이 파일은 150.100.10.0/24 를 Docker 가상 네트워크로 만든다. 공장망(같은 대역)에 라우팅되는 서버
-#   (현장 서버, Site-to-Site VPN 이 붙은 EC2 등)에서는 절대 띄우지 말 것 — 실 PLC 주소를 가린다. 현장 = docker-compose.site.yml
+# ⚠ 이 파일은 150.100.20.0/24 를 Docker 네트워크로 만든다. 이 대역으로 라우팅되는 호스트에서 띄우면 실제 주소가 가려진다.
 name: saehan-plc
 
 services:
@@ -25,7 +24,7 @@ services:
     cap_add: [NET_ADMIN, SETUID, SETGID]
     security_opt: ["no-new-privileges:true"]
     # MAC 고정: 재시작 후 다른 컨테이너의 ARP 캐시(124개 IP → 옛 MAC)가 맞아 바로 재연결된다
-    mac_address: "02:42:96:64:0a:fa"
+    mac_address: "02:42:96:64:14:fa" # 02:42 + IP(150.100.20.250)
     environment:
       BIND_MODE: ip
       ADD_IP_ALIASES: "1"
@@ -39,7 +38,7 @@ services:
     ports:
       - "127.0.0.1:18080:8080" # 시뮬 상태·장애주입 HTTP — 로컬 전용
     networks:
-      plcnet: { ipv4_address: 150.100.10.250 }
+      plcnet: { ipv4_address: 150.100.20.250 }
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
       interval: 30s
@@ -61,9 +60,9 @@ services:
     security_opt: ["no-new-privileges:true"]
     env_file: [{ path: .env, required: false }]
     environment:
-      TARGET_MODE: ip # 설비 IP:502 로 폴링(현장과 동일) — 시작 시 devices.json 으로 Modbus 노드 생성
-      SCOPE: ${SCOPE:-} # 비우면 124대 전부(부하 시험). 예: A-new(신규 27), A(71), B(53)
-      WRITE_POLICY: ${WRITE_POLICY:-registry} # registry: 맵 적용 설비만 쓰기 / all: 시험용 전부 / none
+      TARGET_MODE: ip # 레지스트리의 IP:502 로 폴링 — 시작 시 devices.json 으로 Modbus 노드 생성
+      SCOPE: ${SCOPE:-} # 비우면 124대 전부(부하 시험). 예: A-new(27), A(71), B(53)
+      WRITE_POLICY: ${WRITE_POLICY:-registry} # registry: 맵 적용 설비(A 71)만 설정값 쓰기 / all: 시험용 전부 / none
       POLL_MS: ${POLL_MS:-1000}
       MODBUS_TIMEOUT_MS: ${MODBUS_TIMEOUT_MS:-1000}
       MODBUS_RECONNECT_MS: ${MODBUS_RECONNECT_MS:-2000}
@@ -71,14 +70,14 @@ services:
       OPCUA_ALT_HOSTNAME: ${OPCUA_ALT_HOSTNAME:-}
       # 1880·4840 이 호스트 127.0.0.1 에만 열리므로 인증 없이 기동 허용(.env 에 해시를 넣으면 인증이 켜진다)
       ALLOW_NO_AUTH: ${ALLOW_NO_AUTH:-1}
-    # 응답 없는 PLC 로의 TCP 재연결(SYN 재시도)을 짧게: 망 단절 후 복구 ~30초 → ~2초 (PoC m7 실측)
+    # 응답 없는 PLC 로의 TCP 재연결(SYN 재시도)을 짧게: 망 단절 후 복구 ~30초 → ~2초 (실측)
     sysctls:
       net.ipv4.tcp_syn_retries: "2"
     ports:
       - "127.0.0.1:1880:1880" # 에디터·/saehan/* — 외부 노출 금지(SSH 터널/SSM 포트포워딩)
       - "${OPCUA_BIND:-127.0.0.1}:4840:4840" # OPC UA(보안 None) — 외부 클라이언트가 붙어야 하면 OPCUA_BIND=0.0.0.0 + 보안그룹으로 IP 제한
     networks:
-      plcnet: { ipv4_address: 150.100.10.251 }
+      plcnet: { ipv4_address: 150.100.20.251 }
       appnet: { aliases: [saehan-opcua] } # opcua-client 가 인증서 호스트명(saehan-opcua)으로 접속
     volumes:
       - opcua-pki:/usr/src/node-red/.config/node-opcua-default-nodejs # 서버 인증서 유지
@@ -140,7 +139,7 @@ services:
       emqx: { condition: service_healthy }
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    stop_grace_period: 40s # 종료 시 실행 중인 명령(펄스 되돌리기 포함)을 마무리 — SHUTDOWN_DRAIN_S(25)+여유
+    stop_grace_period: 40s # 종료 시 실행 중인 명령을 마무리 — SHUTDOWN_DRAIN_S(25)+여유
     environment:
       OPCUA_ENDPOINT: opc.tcp://saehan-opcua:4840
       MQTT_URL: mqtt://emqx:1883
@@ -150,7 +149,7 @@ services:
       MQTT_BRIDGE_STATUS_TOPIC: ${MQTT_BRIDGE_STATUS_TOPIC:-saehan/bridge/status}
       SCOPE: ${SCOPE:-} # Node-RED 와 같게(읽기 대상 = Node-RED 주소공간)
       DEVICE_FILTER: ${DEVICE_FILTER:-}
-      CMD_ALLOWED_KEYS: ${CMD_ALLOWED_KEYS:-REMOTE_ON,REMOTE_STOP}
+      CMD_ALLOWED_KEYS: ${CMD_ALLOWED_KEYS:-CURRENT_MAX,CURRENT_MIN,RPM_MAX,RPM_MIN,CAN_SET_QTY,CAN_A_SET_QTY,CAN_B_SET_QTY,DELAY_TIME} # AI 가 쓰는 설정값(RW)
       CMD_MAX_AGE_S: ${CMD_MAX_AGE_S:-10}
       OPCUA_POLL_MS: ${OPCUA_POLL_MS:-1000} # 이 주기 경계마다 전 변수 OPC UA Read → 읽은 직후 전 설비 data 발행(값이 그대로여도)
       OPCUA_STALL_S: ${OPCUA_STALL_S:-} # 비우면 폴링 3번(최소 3초) — 성공한 읽기 없이 이만큼 → UNCERTAIN·쓰기 거절
@@ -175,7 +174,7 @@ networks:
     driver: bridge
     ipam:
       # 설비 IP(.1~.155)는 시뮬레이터 별칭, 컨테이너 자동할당은 .248/29 안에서만
-      config: [{ subnet: 150.100.10.0/24, ip_range: 150.100.10.248/29, gateway: 150.100.10.254 }]
+      config: [{ subnet: 150.100.20.0/24, ip_range: 150.100.20.248/29, gateway: 150.100.20.254 }]
   appnet: # Node-RED(OPC UA) ↔ opcua-client ↔ EMQX — PLC 대역과 분리
     name: saehan-appnet
     driver: bridge

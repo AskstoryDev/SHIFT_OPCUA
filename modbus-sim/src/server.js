@@ -1,6 +1,6 @@
 // ─ 새한 SCREW공정 PLC Modbus TCP 시뮬레이터 — 진입점 ─────────────────────────
 // config/devices.json 의 설비(기본 124대)를 각각 Modbus TCP 서버(slave)로 띄운다.
-// 맵·프로파일은 config/profiles.json, 환경변수는 src/config.js, 동작 가정은 README.md.
+// 맵·프로파일은 config/profiles.json, 환경변수는 src/config.js, 동작은 README.md.
 'use strict';
 
 const { loadAll } = require('../../config/map');

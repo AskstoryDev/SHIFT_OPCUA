@@ -2,6 +2,7 @@
 // 환경변수: MQTT_URL(mqtt://emqx:1883) MQTT_BRIDGE_USER·MQTT_BRIDGE_PASSWORD(필수) MQTT_TOPIC_PREFIX(saehan/screw)
 //           MQTT_BRIDGE_STATUS_TOPIC(saehan/bridge/status) PROBE_EXPECT(124) PROBE_POLL_MS(1000)
 //           PROBE_CMD_EVERY_S(0 = 명령 안 보냄) PROBE_CMD_TAGS(R1,…,R10) PROBE_CMD_UNTIL(epoch ms — 이후로는 명령 안 보냄)
+//           PROBE_CMD_KEY(DELAY_TIME — 브리지 CMD_ALLOWED_KEYS 중 하나) PROBE_CMD_VALUES(0,100 — 실제값, 한 바퀴마다 다음 값)
 // 출력: {type:'sec'} 매초(받은 시각 기준 1초 버킷, 0건인 초도 낸다) · {type:'tick'} 설비 수가 모자란 주기 ·
 //       {type:'bridge'|'status'|'cmd'|'mqtt'} 사건 · 종료(SIGTERM) 시 {type:'summary'}
 //   sec.src  = 받은 시각 − sourceTs(PLC 읽기 → MQTT 수신, GOOD 만)   sec.tick = 받은 시각 − ts(주기 경계 → 수신)
@@ -18,6 +19,12 @@ const POLL = Number(env.PROBE_POLL_MS) || 1000;
 const CMD_EVERY = Number(env.PROBE_CMD_EVERY_S) || 0;
 const CMD_TAGS = (env.PROBE_CMD_TAGS || 'R1,R2,R3,R4,R5,R6,R7,R8,R9,R10').split(',').filter(Boolean);
 const CMD_UNTIL = Number(env.PROBE_CMD_UNTIL) || Infinity;
+const CMD_KEY = env.PROBE_CMD_KEY || 'DELAY_TIME';
+const CMD_VALUES = (env.PROBE_CMD_VALUES || '0,100').split(',').map((s) => s.trim()).filter(Boolean).map(Number);
+if (CMD_EVERY > 0 && (!CMD_VALUES.length || CMD_VALUES.some((x) => !Number.isFinite(x)))) {
+  console.error('PROBE_CMD_VALUES must be comma-separated numbers');
+  process.exit(2);
+}
 if (!env.MQTT_BRIDGE_USER || !env.MQTT_BRIDGE_PASSWORD) {
   console.error('MQTT_BRIDGE_USER / MQTT_BRIDGE_PASSWORD required');
   process.exit(2);
@@ -151,24 +158,26 @@ client.on('message', (topic, buf, packet) => {
     const p = pending.get(base);
     if (!p) return;
     total.cmdResults++;
-    out({ type: 'cmd', t: now, tag, requestId: id, ok: msg.ok, status: msg.status, verified: msg.verified, error: msg.error, ms: now - p.t });
+    out({ type: 'cmd', t: now, tag, key: msg.key ?? p.key, value: msg.value ?? p.value, requestId: id, ok: msg.ok, status: msg.status, verified: msg.verified, error: msg.error, ms: now - p.t });
     if (id === base) pending.delete(base);
   }
 });
 
-// 가벼운 명령 부하(측정 구간에만): REMOTE_STOP 펄스를 PROBE_CMD_TAGS 에 돌아가며 보낸다
+// 가벼운 명령 부하(측정 구간에만): 설정값(PROBE_CMD_KEY) 쓰기를 PROBE_CMD_TAGS 에 돌아가며 보낸다.
+// 한 바퀴 돌 때마다 PROBE_CMD_VALUES 의 다음 값으로 바꿔 같은 값만 되풀이해 쓰지 않는다
 let seq = 0;
 if (CMD_EVERY > 0) {
   setInterval(() => {
     const now = Date.now();
     if (now >= CMD_UNTIL || !client.connected) return;
     const tag = CMD_TAGS[seq % CMD_TAGS.length];
+    const value = CMD_VALUES[Math.floor(seq / CMD_TAGS.length) % CMD_VALUES.length];
     const requestId = `load-${process.pid}-${++seq}`;
-    pending.set(requestId, { tag, t: now });
+    pending.set(requestId, { tag, key: CMD_KEY, value, t: now });
     total.cmdSent++;
     client.publish(
       `${PREFIX}/${tag}/cmd`,
-      JSON.stringify({ key: 'REMOTE_STOP', value: true, pulseMs: 500, requestId, ts: new Date(now).toISOString() }),
+      JSON.stringify({ key: CMD_KEY, value, requestId, ts: new Date(now).toISOString() }),
       { qos: 1, retain: false },
     );
   }, CMD_EVERY * 1000);

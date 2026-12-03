@@ -2,7 +2,8 @@
 # 1초 폴링 부하 측정 — 시험 서버(docker-compose.yml 스택이 떠 있는 호스트)의 ~/saehan 에서 실행.
 #   nohup test/load/run.sh >/dev/null 2>&1 &        # SSH 가 끊겨도 계속 돈다. 결과: loadtest/<UTC 시각>/
 #   BASELINE_S=60 FAULTS=0 TAIL_S=10 test/load/run.sh   # 1분 확인
-# 순서: 정상 부하 BASELINE_S(3600)초(명령 PROBE_CMD_EVERY_S 초마다) → 장애 시나리오(FAULTS=1, faults.sh, 약 10분) → 꼬리 TAIL_S(120)초 — 합계 약 72분
+# 순서: 정상 부하 BASELINE_S(3600)초(설정값 쓰기 명령 PROBE_CMD_EVERY_S(30)초마다, 기본 R1~R10 DELAY_TIME 0↔100)
+#       → 장애 시나리오(FAULTS=1, faults.sh, 약 10분) → 마무리 TAIL_S(120)초 — 합계 약 72분
 # 결과 파일: env.txt(환경) sample.jsonl(자원·healthz, 5초) probe.jsonl(MQTT 소비자, 1초) events.jsonl(구간·장애 표시)
 # 분석: node test/load/report.js <결과 폴더>  → <결과 폴더>/summary.md
 #   서버에 node 가 없으면 브리지 이미지로: docker run --rm -v "$PWD:/w" -w /w --entrypoint node saehan-opcua-client:latest test/load/report.js <결과 폴더>
@@ -46,7 +47,7 @@ trap cleanup EXIT
   done
   docker exec saehan-opcua-client env | grep -E '^(OPCUA_POLL_MS|OPCUA_STALL_S|OPCUA_WATCHDOG_S|MQTT_DATA_ON_CHANGE|MQTT_DATA_QOS|SCOPE|DEVICE_FILTER|CMD_[A-Z_]+)=' || true
   echo "nodered tcp_syn_retries: $(docker exec saehan-nodered cat /proc/sys/net/ipv4/tcp_syn_retries)"
-  docker logs saehan-opcua-client 2>&1 | grep -E '\[bridge\] v' | tail -1
+  docker logs saehan-opcua-client 2>&1 | grep -E '\[bridge\] v' | tail -1 || true
 } >"$OUT/env.txt" 2>&1
 
 python3 test/load/sample.py >"$OUT/sample.jsonl" 2>"$OUT/sample.err" &
@@ -61,6 +62,7 @@ mark baseline-start
 docker run -d --name saehan-load-probe --network saehan-appnet --env-file "$CRED" \
   -e NODE_PATH=/app/opcua-client/node_modules -e MQTT_URL=mqtt://emqx:1883 \
   -e PROBE_CMD_EVERY_S="$CMD_EVERY_S" -e PROBE_CMD_UNTIL="$(($(date +%s%3N) + BASELINE_S * 1000))" \
+  -e PROBE_CMD_KEY -e PROBE_CMD_VALUES -e PROBE_CMD_TAGS \
   -v "$PWD/test/load:/load:ro" --entrypoint node "$IMAGE" /load/probe.js >/dev/null
 rm -f "$CRED"
 docker logs -f saehan-load-probe >"$OUT/probe.jsonl" 2>"$OUT/probe.err" &
